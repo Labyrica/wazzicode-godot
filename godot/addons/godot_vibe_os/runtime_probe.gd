@@ -4,6 +4,7 @@ const DebugLogger = preload("debug_logger.gd")
 const MESSAGE_PREFIX := "godot_vibe_os"
 const SAMPLE_INTERVAL_MS := 250
 const MAX_EVENT_BATCH := 64
+const SCRIPT_ERROR_INTERVAL_MS := 100
 const MAX_CAPTURE_WIDTH := 1280
 const MAX_CAPTURE_HEIGHT := 720
 const MAX_CAPTURE_BYTES := 4 * 1024 * 1024
@@ -20,13 +21,14 @@ var _capture_registered := false
 var _capture_in_progress := false
 var _sequence_in_progress := false
 var _last_sample_at := 0
+var _last_script_error_at := -SCRIPT_ERROR_INTERVAL_MS
 
 
 func _init() -> void:
 	process_mode = Node.PROCESS_MODE_ALWAYS
 	if not EngineDebugger.is_active():
 		return
-	_logger = DebugLogger.new("runtime")
+	_logger = DebugLogger.new("runtime", _send_script_error)
 	OS.add_logger(_logger)
 	_logger_registered = true
 	if not EngineDebugger.has_capture(MESSAGE_PREFIX):
@@ -47,22 +49,43 @@ func _exit_tree() -> void:
 	if _logger_registered:
 		OS.remove_logger(_logger)
 		_logger_registered = false
+		_send_all_events()
+		# The debugger connection writes every 7 ms on its own thread, and the process may end sooner.
+		OS.delay_msec(20)
 
 
 func _process(_delta: float) -> void:
 	if not EngineDebugger.is_active():
 		return
-	var drained: Dictionary = _logger.drain(MAX_EVENT_BATCH)
-	var events: Array = drained.events
-	if not events.is_empty() or int(drained.dropped) > 0:
-		var timestamp := Time.get_ticks_msec()
-		for event in events:
-			event["timestampMs"] = timestamp
-		EngineDebugger.send_message("%s:events" % MESSAGE_PREFIX, [events, int(drained.dropped)])
+	_send_events()
 	var now := Time.get_ticks_msec()
 	if now - _last_sample_at >= SAMPLE_INTERVAL_MS:
 		_last_sample_at = now
 		EngineDebugger.send_message("%s:sample" % MESSAGE_PREFIX, [_performance_sample(now)])
+
+
+func _send_events() -> bool:
+	var drained: Dictionary = _logger.drain(MAX_EVENT_BATCH)
+	var events: Array = drained.events
+	if events.is_empty() and int(drained.dropped) == 0:
+		return false
+	EngineDebugger.send_message("%s:events" % MESSAGE_PREFIX, [events, int(drained.dropped)])
+	return true
+
+
+func _send_all_events() -> void:
+	for _batch in ceili(float(DebugLogger.MAX_PENDING) / MAX_EVENT_BATCH):
+		if not _send_events():
+			return
+
+
+## The debugger usually stops the main thread right after a script error on it is logged, and then _process() no longer runs.
+func _send_script_error() -> void:
+	var now := Time.get_ticks_msec()
+	if OS.get_thread_caller_id() != OS.get_main_thread_id() or now - _last_script_error_at < SCRIPT_ERROR_INTERVAL_MS:
+		return
+	_last_script_error_at = now
+	_send_all_events()
 
 
 func _announce() -> void:
@@ -80,6 +103,9 @@ func _announce() -> void:
 
 func _capture_message(message: String, data: Array) -> bool:
 	match message:
+		"announce":
+			_announce()
+			return true
 		"screenshot":
 			return _begin_screenshot(data)
 		"capture_frames":

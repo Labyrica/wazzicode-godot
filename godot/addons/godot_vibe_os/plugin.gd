@@ -11,6 +11,9 @@ var _debugger
 
 
 func _enter_tree() -> void:
+	# Set for headless helper processes, whose bridge could take the place of the open editor's.
+	if OS.get_environment("GODOT_VIBE_OS_NO_BRIDGE") == "1":
+		return
 	_debugger = DebuggerBridge.new()
 	_debugger.start()
 	add_debugger_plugin(_debugger)
@@ -35,4 +38,5 @@ func _exit_tree() -> void:
 func _runtime_probe_configured() -> bool:
 	if not ProjectSettings.has_setting(RUNTIME_PROBE_SETTING):
 		return false
-	return str(ProjectSettings.get_setting(RUNTIME_PROBE_SETTING, "")).trim_prefix("*") == RUNTIME_PROBE_PATH
+	# An autoload that was added in the editor is stored as uid://.
+	return ResourceUID.ensure_path(str(ProjectSettings.get_setting(RUNTIME_PROBE_SETTING, "")).trim_prefix("*")) == RUNTIME_PROBE_PATH

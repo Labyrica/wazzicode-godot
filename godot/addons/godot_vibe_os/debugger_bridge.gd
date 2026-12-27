@@ -17,12 +17,16 @@ const MAX_SEQUENCE_PAGE := 4
 
 var _editor_logger: Logger = DebugLogger.new("editor")
 var _logger_registered := false
+var _unsafe_text := RegEx.create_from_string("[\\x01-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]")
 var _session_id := -1
 var _run_id := ""
 var _started_at := 0
 var _stopped_at = null
 var _runtime_connected := false
 var _breaked := false
+# By session: the last script error that the game logged, and the last stop whose reason it had not logged by then.
+var _last_logged := {}
+var _unlogged_stops := {}
 var _runtime: Dictionary = {}
 var _events: Array[Dictionary] = []
 var _samples: Array[Dictionary] = []
@@ -65,13 +69,26 @@ func _setup_session(session_id: int) -> void:
 	session.stopped.connect(Callable(self, "_session_stopped").bind(session_id))
 	session.breaked.connect(Callable(self, "_session_breaked").bind(session_id))
 	session.continued.connect(Callable(self, "_session_continued").bind(session_id))
+	# A session does not pass on why the game stopped. The debugger panel that it listens to does.
+	for connection in session.get_incoming_connections():
+		var panel_signal: Signal = connection["signal"]
+		if panel_signal.get_name() == "breaked":
+			panel_signal.connect(Callable(self, "_panel_breaked").bind(session_id))
+			Signal(panel_signal.get_object(), "stack_dump").connect(Callable(self, "_panel_stack_dump").bind(session_id))
 
 
 func _capture(message: String, data: Array, session_id: int) -> bool:
 	if not message.begins_with(MESSAGE_PREFIX + ":"):
 		return false
 	if _session_id != session_id:
-		_begin_session(session_id)
+		# A run can have several game instances. Its identity and measurements are those of the first one,
+		# until that one exits and the run goes on.
+		if not _is_session_active() and (_session_id < 0 or EditorInterface.is_playing_scene()):
+			_begin_session(session_id)
+			if message != "godot_vibe_os:hello":
+				get_session(session_id).send_message("%s:announce" % MESSAGE_PREFIX, [])
+		elif message != "godot_vibe_os:events":
+			return true
 	match message:
 		"godot_vibe_os:hello":
 			var payload := _dictionary_at(data, 0)
@@ -87,7 +104,7 @@ func _capture(message: String, data: Array, session_id: int) -> bool:
 			var received: Array = data[0] if data.size() > 0 and typeof(data[0]) == TYPE_ARRAY else []
 			for event in received:
 				if typeof(event) == TYPE_DICTIONARY:
-					_append_event(event)
+					_accept_event(event, session_id)
 			if data.size() > 1:
 				_dropped_events += maxi(0, int(data[1]))
 		"godot_vibe_os:sample":
@@ -143,7 +160,7 @@ func snapshot(params: Dictionary) -> Dictionary:
 				break
 	var session := get_session(_session_id) if _session_id >= 0 else null
 	if session != null and session.is_active():
-		_breaked = session.is_breaked()
+		_breaked = session.is_breaked() and _unlogged_stops.get(_session_id, {"reported": true}).reported
 	@warning_ignore("incompatible_ternary")
 	return {
 		"runId": _run_id,
@@ -272,17 +289,23 @@ func _accept_frame(payload: Dictionary) -> void:
 
 
 func is_run_active(run_id: String) -> bool:
-	if run_id.is_empty() or run_id != _run_id or _stopped_at != null:
-		return false
+	return not run_id.is_empty() and run_id == _run_id and _stopped_at == null and _is_session_active()
+
+
+func _is_session_active() -> bool:
 	var session := get_session(_session_id) if _session_id >= 0 else null
 	return session != null and session.is_active()
 
 
 func _session_started(session_id: int) -> void:
-	_begin_session(session_id)
+	_last_logged.erase(session_id)
+	_unlogged_stops.erase(session_id)
+	if session_id == _session_id or not _is_session_active():
+		_begin_session(session_id)
 
 
 func _session_stopped(session_id: int) -> void:
+	_report_unlogged_stop(session_id, {})
 	if session_id != _session_id:
 		return
 	_drain_editor_logs()
@@ -305,6 +328,54 @@ func _session_breaked(_can_debug: bool, session_id: int) -> void:
 func _session_continued(session_id: int) -> void:
 	if session_id == _session_id:
 		_breaked = false
+
+
+## Endless recursion and a script that does not parse stop the game without a log entry, and the entry of an error on
+## another thread than the main one arrives after the stop, or never while the main thread waits for that thread.
+func _panel_breaked(stopped: bool, _can_continue: bool, reason: String, has_stack: bool, session_id: int) -> void:
+	_report_unlogged_stop(session_id, {})
+	if not stopped or reason in ["", "Breakpoint", "Breakpoint Statement"]:
+		return
+	reason = reason.left(DebugLogger.MAX_MESSAGE_CHARS)
+	if reason == _last_logged.get(session_id):
+		_last_logged.erase(session_id)
+		return
+	_unlogged_stops[session_id] = {"reason": reason, "reported": false}
+	if not has_stack:
+		_report_unlogged_stop(session_id, {})
+
+
+func _panel_stack_dump(stack: Array, session_id: int) -> void:
+	_report_unlogged_stop(session_id, _dictionary_at(stack, 0))
+
+
+func _report_unlogged_stop(session_id: int, frame: Dictionary) -> void:
+	var stop: Dictionary = _unlogged_stops.get(session_id, {"reported": true})
+	if stop.reported:
+		return
+	stop.reported = true
+	_append_event({
+		"source": "runtime",
+		"severity": "error",
+		"kind": "script",
+		"message": stop.reason,
+		"file": frame.get("file", ""),
+		"line": frame.get("line", 0),
+		"function": frame.get("function", ""),
+	})
+
+
+func _accept_event(event: Dictionary, session_id: int) -> void:
+	if str(event.get("kind", "")) == "script":
+		var message := str(event.get("message", ""))
+		var stop: Dictionary = _unlogged_stops.get(session_id, {})
+		if stop.is_empty() or message != stop.reason:
+			_last_logged[session_id] = message
+		else:
+			_unlogged_stops.erase(session_id)
+			if stop.reported:
+				return
+	_append_event(event)
 
 
 func _begin_session(session_id: int) -> void:
@@ -372,7 +443,6 @@ func _drain_editor_logs() -> void:
 	var drained: Dictionary = _editor_logger.drain(MAX_DRAINED_EDITOR_EVENTS)
 	for event in drained.events:
 		if typeof(event) == TYPE_DICTIONARY:
-			event["timestampMs"] = Time.get_ticks_msec()
 			_append_event(event)
 	_dropped_events += maxi(0, int(drained.dropped))
 
@@ -438,10 +508,4 @@ func _finite_or_zero(value: Variant) -> float:
 
 
 func _json_safe_text(value: String, max_chars: int) -> String:
-	var sanitized := value
-	for code in range(1, 32):
-		if code == 9 or code == 10 or code == 13:
-			continue
-		sanitized = sanitized.replace(String.chr(code), "")
-	sanitized = sanitized.replace(String.chr(127), "")
-	return sanitized.left(max_chars)
+	return _unsafe_text.sub(value, "", true).left(max_chars)

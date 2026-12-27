@@ -2,12 +2,18 @@
 extends RefCounted
 
 const MAX_REFLECTION_ITEMS := 500
-const MAX_PROPERTY_ITEMS := 200
+const MAX_PROPERTY_ITEMS := 500
+## Properties take the editor about 0.5 ms and 5 KB per node.
+const MAX_NODES_WITH_PROPERTIES := 1000
 
 var _uptime: Callable
 var _debugger
 ## Import state tracked from signals on editors without EditorFileSystem.is_importing() (pre-4.7).
 var _reimporting := false
+var _starting := false
+var _rescan_pending := false
+var _inherited_paths := {}
+var _inherited_paths_root_id := 0
 
 
 func _init(uptime: Callable, debugger) -> void:
@@ -17,6 +23,9 @@ func _init(uptime: Callable, debugger) -> void:
 	if not filesystem.has_method("is_importing"):
 		filesystem.resources_reimporting.connect(_on_resources_reimporting)
 		filesystem.resources_reimported.connect(_on_resources_reimported)
+	if filesystem.is_scanning():
+		_starting = true
+		filesystem.sources_changed.connect(_on_started, CONNECT_ONE_SHOT)
 
 
 func _on_resources_reimporting(_resources: PackedStringArray) -> void:
@@ -27,10 +36,18 @@ func _on_resources_reimported(_resources: PackedStringArray) -> void:
 	_reimporting = false
 
 
+func _on_started(_sources_exist: bool) -> void:
+	_starting = false
+
+
 func _is_importing(filesystem: EditorFileSystem) -> bool:
 	if filesystem.has_method("is_importing"):
 		return bool(filesystem.call("is_importing"))
 	return _reimporting
+
+
+func _is_scanning(filesystem: EditorFileSystem) -> bool:
+	return _rescan_pending or filesystem.is_scanning()
 
 
 func health() -> Dictionary:
@@ -41,11 +58,15 @@ func health() -> Dictionary:
 		"projectPath": _project_path(),
 		"uptimeMs": _uptime.call(),
 		"isPlaying": EditorInterface.is_playing_scene(),
-		"filesystemScanning": filesystem.is_scanning(),
+		"filesystemScanning": _is_scanning(filesystem),
 	}
 
 
 func dispatch(method: String, params: Dictionary) -> Dictionary:
+	# After its first scan the editor restores the tabs of the last session and activates one of them.
+	# A scene opened before that would lose its place, and later edits would go to another scene.
+	if _starting and (method == "play.run" or method.get_slice(".", 0) in ["scene", "selection", "edit"]):
+		return _fail("GODOT_RELOADING", "The editor is still loading the project and has not opened its scenes yet.")
 	match method:
 		"system.health":
 			return _ok(health())
@@ -119,9 +140,14 @@ func _get_open_scenes() -> Dictionary:
 	var edited := EditorInterface.get_edited_scene_root()
 	var unsaved: Variant = _unsaved_scenes()
 	var scenes: Array = []
-	for index in range(max(paths.size(), roots.size())):
-		var root: Node = roots[index] if index < roots.size() else null
-		var path := paths[index] if index < paths.size() else _scene_path(root)
+	# Godot 4.7 also lists tabs without a root node, which get_open_scene_roots() leaves out.
+	var rootless := paths.size() - roots.size()
+	for path in paths:
+		var root: Node = null
+		if rootless > 0 and (roots.is_empty() or _scene_path(roots[0]) != path):
+			rootless -= 1
+		else:
+			root = roots.pop_front()
 		scenes.append({
 			"path": path,
 			"name": str(root.name) if root != null else path.get_file().get_basename(),
@@ -166,8 +192,10 @@ func _get_scene_tree(params: Dictionary) -> Dictionary:
 	var max_depth := clampi(_int_param(params, "maxDepth", 32), 0, 128)
 	var max_nodes := clampi(_int_param(params, "maxNodes", 5000), 1, 20_000)
 	var include_properties := _bool_param(params, "includeProperties", false)
-	var state := {"count": 0, "truncated": false}
-	var tree := _node_tree(root, start, 0, max_depth, max_nodes, include_properties, state)
+	if include_properties:
+		max_nodes = mini(max_nodes, MAX_NODES_WITH_PROPERTIES)
+	var state := {"count": 0, "truncated": false, "owner_paths": {}}
+	var tree := _node_tree(root, start, _relative_path(root, start), 0, max_depth, max_nodes, include_properties, state)
 	return _ok({
 		"scenePath": _scene_path(root),
 		"root": tree,
@@ -176,18 +204,22 @@ func _get_scene_tree(params: Dictionary) -> Dictionary:
 	})
 
 
-func _node_tree(scene_root: Node, node: Node, depth: int, max_depth: int, max_nodes: int, include_properties: bool, state: Dictionary) -> Dictionary:
+func _node_tree(scene_root: Node, node: Node, path: String, depth: int, max_depth: int, max_nodes: int, include_properties: bool, state: Dictionary) -> Dictionary:
 	state.count += 1
-	var item := _node_summary(scene_root, node)
+	var owner_paths: Dictionary = state.owner_paths
+	if not owner_paths.has(node.owner):
+		owner_paths[node.owner] = _relative_path(scene_root, node.owner)
+	var item := _node_summary(node, path, owner_paths[node.owner])
 	if include_properties:
-		item["properties"] = _object_properties(node, MAX_PROPERTY_ITEMS)
+		item["properties"] = _object_properties(node, MAX_PROPERTY_ITEMS, state)
 	var children: Array = []
 	if depth < max_depth:
 		for child in node.get_children():
 			if state.count >= max_nodes:
 				state.truncated = true
 				break
-			children.append(_node_tree(scene_root, child, depth + 1, max_depth, max_nodes, include_properties, state))
+			var child_path := str(child.name) if path == "." else path + "/" + str(child.name)
+			children.append(_node_tree(scene_root, child, child_path, depth + 1, max_depth, max_nodes, include_properties, state))
 	item["children"] = children
 	return item
 
@@ -198,7 +230,7 @@ func _inspect_selection(params: Dictionary) -> Dictionary:
 	var max_properties := clampi(_int_param(params, "maxProperties", 100), 1, MAX_PROPERTY_ITEMS)
 	var nodes: Array = []
 	for node in EditorInterface.get_selection().get_selected_nodes():
-		var item := _node_summary(root, node)
+		var item := _node_summary(node, _relative_path(root, node), _relative_path(root, node.owner))
 		if include_properties:
 			item["properties"] = _object_properties(node, max_properties)
 		nodes.append(item)
@@ -211,16 +243,29 @@ func _filesystem_status() -> Dictionary:
 
 func _filesystem_scan() -> Dictionary:
 	var filesystem := EditorInterface.get_resource_filesystem()
-	filesystem.scan()
+	if not _rescan_pending:
+		_scan(filesystem)
 	var result := _filesystem_status_payload(filesystem)
 	result["requested"] = true
 	return _ok(result)
 
 
+## scan() does nothing while another scan runs or has yet to hand over its result, and that one may be
+## past the new files already. So the request is repeated after it.
+func _scan(filesystem: EditorFileSystem) -> void:
+	if not filesystem.is_scanning():
+		filesystem.scan()
+		if filesystem.is_scanning():
+			_rescan_pending = false
+			return
+	_rescan_pending = true
+	filesystem.sources_changed.connect(_scan.bind(filesystem).unbind(1), CONNECT_ONE_SHOT | CONNECT_DEFERRED)
+
+
 func _filesystem_status_payload(filesystem: EditorFileSystem) -> Dictionary:
 	var root := filesystem.get_filesystem()
 	return {
-		"scanning": filesystem.is_scanning(),
+		"scanning": _is_scanning(filesystem),
 		"importing": _is_importing(filesystem),
 		"progress": filesystem.get_scanning_progress(),
 		"indexedFiles": _count_files(root) if root != null else 0,
@@ -291,11 +336,11 @@ func _class_reflection(class_type: String, params: Dictionary, limit: int) -> Di
 		"instantiable": ClassDB.can_instantiate(class_type),
 	}
 	if _bool_param(params, "includeProperties", true):
-		result["properties"] = _json_value(ClassDB.class_get_property_list(class_type, not include_inherited)).slice(0, limit)
+		result["properties"] = _json_value(ClassDB.class_get_property_list(class_type, not include_inherited).slice(0, limit))
 	if _bool_param(params, "includeMethods", true):
-		result["methods"] = _json_value(ClassDB.class_get_method_list(class_type, not include_inherited)).slice(0, limit)
+		result["methods"] = _json_value(ClassDB.class_get_method_list(class_type, not include_inherited).slice(0, limit))
 	if _bool_param(params, "includeSignals", false):
-		result["signals"] = _json_value(ClassDB.class_get_signal_list(class_type, not include_inherited)).slice(0, limit)
+		result["signals"] = _json_value(ClassDB.class_get_signal_list(class_type, not include_inherited).slice(0, limit))
 	return result
 
 
@@ -326,10 +371,10 @@ func _capture_viewport(params: Dictionary, capture_3d: bool) -> Dictionary:
 		return _fail("FILE_WRITE_FAILED", "Could not create capture directory.", {"error": error_string(directory_error)})
 	if _capture_path_has_link(absolute):
 		return _fail("INVALID_ARGUMENT", "Capture outputPath cannot contain symbolic links or reparse points.")
-	var save_error := image.save_png(absolute)
+	var png := image.save_png_to_buffer()
+	var save_error := _write_file(absolute, png) if not png.is_empty() else FAILED
 	if save_error != OK:
 		return _fail("FILE_WRITE_FAILED", "Could not save viewport capture.", {"error": error_string(save_error)})
-	var png := image.save_png_to_buffer()
 	return _ok({
 		"kind": kind,
 		"mimeType": "image/png",
@@ -340,6 +385,14 @@ func _capture_viewport(params: Dictionary, capture_3d: bool) -> Dictionary:
 		"height": image.get_height(),
 		"bytes": png.size(),
 	})
+
+
+func _write_file(absolute: String, contents: PackedByteArray) -> Error:
+	var file := FileAccess.open(absolute, FileAccess.WRITE)
+	if file == null:
+		return FileAccess.get_open_error()
+	file.store_buffer(contents)
+	return file.get_error()
 
 
 func _capture_path(requested: String, kind: String) -> Dictionary:
@@ -412,11 +465,14 @@ func _save_scene(params: Dictionary) -> Dictionary:
 	var root_result := _require_scene_root()
 	if not root_result.ok:
 		return root_result
-	var path := _string_param(params, "path", _scene_path(root_result.value))
+	var current_path := _scene_path(root_result.value)
+	var path := _string_param(params, "path", current_path)
 	if path.is_empty():
 		return _fail("SCENE_SAVE_FAILED", "An unsaved scene requires an explicit res:// path.")
 	if not _is_project_resource_path(path):
 		return _fail("INVALID_ARGUMENT", "Scene paths must start with res://.")
+	if path != current_path and (EditorInterface.get_open_scenes().has(path) or (not current_path.is_empty() and FileAccess.file_exists(path))):
+		return _fail("INVALID_ARGUMENT", "Saving here would replace '%s' with the active scene. Open that scene to save it, or choose a new path." % path, {"activeScene": current_path})
 	EditorInterface.mark_scene_as_unsaved()
 	EditorInterface.save_scene_as(path, _bool_param(params, "withPreview", true) and DisplayServer.get_name() != "headless")
 	var saved_root := EditorInterface.get_edited_scene_root()
@@ -440,6 +496,10 @@ func _set_property(params: Dictionary) -> Dictionary:
 	var property_name := _string_param(params, "property", "")
 	if property_name.is_empty() or not params.has("value"):
 		return _fail("INVALID_ARGUMENT", "edit.setProperty requires property and value.")
+	var root := EditorInterface.get_edited_scene_root()
+	var editable := _require_own(root, node) if property_name == "name" and node != root else _require_saved(root, node)
+	if not editable.ok:
+		return editable
 	var property_info := _find_property(node, property_name)
 	if property_info.is_empty():
 		return _fail("PROPERTY_NOT_FOUND", "%s has no property '%s'." % [node.get_class(), property_name])
@@ -453,7 +513,7 @@ func _set_property(params: Dictionary) -> Dictionary:
 	undo.add_undo_property(node, property_name, previous)
 	undo.commit_action()
 	return _ok({
-		"nodePath": _relative_path(EditorInterface.get_edited_scene_root(), node),
+		"nodePath": _relative_path(root, node),
 		"property": property_name,
 		"previous": _json_value(previous),
 		"value": _json_value(node.get(property_name)),
@@ -469,6 +529,9 @@ func _create_node(params: Dictionary) -> Dictionary:
 	var parent := _resolve_node(root, parent_path)
 	if parent == null:
 		return _fail("NODE_NOT_FOUND", "No parent exists at '%s'." % parent_path)
+	var editable := _require_saved(root, parent)
+	if not editable.ok:
+		return editable
 	var class_type := _string_param(params, "className", _string_param(params, "type", "Node"))
 	if not ClassDB.class_exists(class_type) or not ClassDB.can_instantiate(class_type):
 		return _fail("CLASS_NOT_FOUND", "Godot class '%s' cannot be instantiated." % class_type)
@@ -497,7 +560,7 @@ func _create_node(params: Dictionary) -> Dictionary:
 	undo.add_do_reference(node)
 	undo.add_undo_method(parent, &"remove_child", node)
 	undo.commit_action()
-	return _ok(_node_summary(root, node))
+	return _ok(_node_summary(node, _relative_path(root, node), _relative_path(root, node.owner)))
 
 
 func _delete_node(params: Dictionary) -> Dictionary:
@@ -508,18 +571,18 @@ func _delete_node(params: Dictionary) -> Dictionary:
 	var node: Node = target_result.value
 	if node == root:
 		return _fail("INVALID_ARGUMENT", "The edited scene root cannot be deleted.")
+	var removable := _require_own(root, node)
+	if not removable.ok:
+		return removable
 	var parent := node.get_parent()
-	if parent == null:
-		return _fail("INVALID_ARGUMENT", "The node has no parent.")
 	var previous_path := _relative_path(root, node)
-	var previous_owner := node.owner
-	var previous_index := node.get_index()
 	var undo := EditorInterface.get_editor_undo_redo()
 	undo.create_action("Godot Vibe OS: Delete %s" % node.name, UndoRedo.MERGE_DISABLE, root)
 	undo.add_do_method(parent, &"remove_child", node)
 	undo.add_undo_method(parent, &"add_child", node, true)
-	undo.add_undo_method(node, &"set_owner", previous_owner)
-	undo.add_undo_method(parent, &"move_child", node, previous_index)
+	undo.add_undo_method(parent, &"move_child", node, node.get_index())
+	for owned in _nodes_losing_owner(node):
+		undo.add_undo_method(owned, &"set_owner", root)
 	undo.add_undo_reference(node)
 	undo.commit_action()
 	return _ok({"nodePath": previous_path, "deleted": node.get_parent() == null})
@@ -539,19 +602,55 @@ func _reparent_node(params: Dictionary) -> Dictionary:
 		return _fail("NODE_NOT_FOUND", "No parent exists at '%s'." % new_parent_path)
 	if new_parent == node or node.is_ancestor_of(new_parent):
 		return _fail("INVALID_ARGUMENT", "A node cannot be parented below itself.")
+	var movable := _require_own(root, node)
+	if not movable.ok:
+		return movable
+	var editable := _require_saved(root, new_parent)
+	if not editable.ok:
+		return editable
 	var old_parent := node.get_parent()
-	var old_owner := node.owner
-	var old_index := node.get_index()
-	var keep_transform := _bool_param(params, "keepGlobalTransform", true)
-	var undo := EditorInterface.get_editor_undo_redo()
-	undo.create_action("Godot Vibe OS: Reparent %s" % node.name, UndoRedo.MERGE_DISABLE, root)
-	undo.add_do_method(node, &"reparent", new_parent, keep_transform)
-	undo.add_do_method(node, &"set_owner", root)
-	undo.add_undo_method(node, &"reparent", old_parent, keep_transform)
-	undo.add_undo_method(node, &"set_owner", old_owner)
-	undo.add_undo_method(old_parent, &"move_child", node, old_index)
-	undo.commit_action()
+	if new_parent != old_parent:
+		var undo := EditorInterface.get_editor_undo_redo()
+		undo.create_action("Godot Vibe OS: Reparent %s" % node.name, UndoRedo.MERGE_DISABLE, root)
+		undo.add_do_method(old_parent, &"remove_child", node)
+		undo.add_do_method(new_parent, &"add_child", node, true)
+		undo.add_undo_method(new_parent, &"remove_child", node)
+		undo.add_undo_method(node, &"set_name", node.name)
+		undo.add_undo_method(old_parent, &"add_child", node, true)
+		undo.add_undo_method(old_parent, &"move_child", node, node.get_index())
+		for owned in _nodes_losing_owner(node):
+			undo.add_do_method(owned, &"set_owner", root)
+			undo.add_undo_method(owned, &"set_owner", root)
+		var placement := _placement_properties(node)
+		if not placement.is_empty() and _bool_param(params, "keepGlobalTransform", true):
+			var global_property := &"global_position" if node is Control else &"global_transform"
+			undo.add_do_property(node, global_property, node.get(global_property))
+		for property in placement:
+			undo.add_undo_property(node, property, node.get(property))
+		undo.commit_action()
 	return _ok({"nodePath": _relative_path(root, node), "parentPath": _relative_path(root, new_parent)})
+
+
+## Taking a node out of the tree clears the owner of every node below it that the scene root owns,
+## and a node without an owner is not saved.
+func _nodes_losing_owner(node: Node) -> Array[Node]:
+	var nodes: Array[Node] = [node]
+	for child in node.find_children("*", "", true, false):
+		if child.owner == node.owner:
+			nodes.append(child)
+	return nodes
+
+
+## The stored properties that say where a node sits. Undo restores these because a transform that
+## went through its global form and back is no longer exactly the same.
+func _placement_properties(node: Node) -> PackedStringArray:
+	if node is Node3D:
+		return ["transform"]
+	if node is Node2D:
+		return ["position", "rotation", "scale", "skew"]
+	if node is Control:
+		return ["layout_mode", "anchors_preset", "anchor_left", "anchor_top", "anchor_right", "anchor_bottom", "offset_left", "offset_top", "offset_right", "offset_bottom", "grow_horizontal", "grow_vertical", "rotation", "scale"]
+	return []
 
 
 func _instantiate_scene(params: Dictionary) -> Dictionary:
@@ -569,7 +668,14 @@ func _instantiate_scene(params: Dictionary) -> Dictionary:
 	var parent := _resolve_node(root, parent_path)
 	if parent == null:
 		return _fail("NODE_NOT_FOUND", "No parent exists at '%s'." % parent_path)
+	var editable := _require_saved(root, parent)
+	if not editable.ok:
+		return editable
+	if not root.scene_file_path.is_empty() and _contains_scene(packed, root.scene_file_path):
+		return _fail("INVALID_ARGUMENT", "'%s' contains the edited scene, so it cannot be instantiated inside it." % scene_path)
 	var node: Node = packed.instantiate(PackedScene.GEN_EDIT_STATE_INSTANCE)
+	if node == null:
+		return _fail("RESOURCE_NOT_FOUND", "'%s' could not be instantiated." % scene_path)
 	var requested_name := _string_param(params, "name", "")
 	if not requested_name.is_empty():
 		node.name = requested_name
@@ -580,9 +686,22 @@ func _instantiate_scene(params: Dictionary) -> Dictionary:
 	undo.add_do_reference(node)
 	undo.add_undo_method(parent, &"remove_child", node)
 	undo.commit_action()
-	var result := _node_summary(root, node)
+	var result := _node_summary(node, _relative_path(root, node), _relative_path(root, node.owner))
 	result["sourceScene"] = scene_path
 	return _ok(result)
+
+
+## Follows instanced scenes and the scene each one inherits from.
+func _contains_scene(packed: PackedScene, scene_path: String, visited := {}) -> bool:
+	if packed.resource_path == scene_path:
+		return true
+	visited[packed] = true
+	var state := packed.get_state()
+	for index in range(state.get_node_count()):
+		var instance := state.get_node_instance(index)
+		if instance != null and not visited.has(instance) and _contains_scene(instance, scene_path, visited):
+			return true
+	return false
 
 
 func _play_run(params: Dictionary) -> Dictionary:
@@ -602,7 +721,7 @@ func _play_run(params: Dictionary) -> Dictionary:
 				return _fail("FEATURE_UNAVAILABLE", "The current scene must be saved before it can run.")
 			EditorInterface.play_current_scene()
 		"main":
-			requested_scene = str(ProjectSettings.get_setting("application/run/main_scene", ""))
+			requested_scene = ResourceUID.ensure_path(str(ProjectSettings.get_setting("application/run/main_scene", "")))
 			if requested_scene.is_empty() or not ResourceLoader.exists(requested_scene, "PackedScene"):
 				return _fail("RESOURCE_NOT_FOUND", "The project does not have a loadable main scene.")
 			EditorInterface.play_main_scene()
@@ -669,7 +788,8 @@ func _debug_capture_frames(params: Dictionary) -> Dictionary:
 func _play_status_payload() -> Dictionary:
 	return {
 		"playing": EditorInterface.is_playing_scene(),
-		"scenePath": EditorInterface.get_playing_scene(),
+		# The main scene is reported as the project setting names it, which can be uid://.
+		"scenePath": ResourceUID.ensure_path(EditorInterface.get_playing_scene()),
 	}
 
 
@@ -802,11 +922,14 @@ func _find_property(object: Object, property_name: String) -> Dictionary:
 	return {}
 
 
-func _object_properties(object: Object, limit: int) -> Array:
+func _object_properties(object: Object, limit: int, state := {}) -> Array:
 	var properties: Array = []
 	for info in object.get_property_list():
 		if (int(info.get("usage", 0)) & PROPERTY_USAGE_EDITOR) == 0:
 			continue
+		if properties.size() == limit:
+			state.truncated = true
+			break
 		var property_name := str(info.name)
 		properties.append({
 			"name": property_name,
@@ -816,20 +939,16 @@ func _object_properties(object: Object, limit: int) -> Array:
 			"hintString": str(info.get("hint_string", "")),
 			"value": _json_value(object.get(property_name)),
 		})
-		if properties.size() >= limit:
-			break
 	return properties
 
 
-func _node_summary(scene_root: Node, node: Node) -> Dictionary:
-	if node == null:
-		return {}
+func _node_summary(node: Node, path: String, owner_path: String) -> Dictionary:
 	return {
 		"name": str(node.name),
 		"type": node.get_class(),
-		"path": _relative_path(scene_root, node),
+		"path": path,
 		"sceneFilePath": node.scene_file_path,
-		"ownerPath": _relative_path(scene_root, node.owner),
+		"ownerPath": owner_path,
 		"childCount": node.get_child_count(),
 		"instanceId": node.get_instance_id(),
 	}
@@ -908,11 +1027,53 @@ func _resolve_node(root: Node, path: String) -> Node:
 	if root == null:
 		return null
 	var normalized := path.strip_edges().trim_prefix("/")
-	if normalized.is_empty() or normalized == "." or normalized == str(root.name) or path == str(root.get_path()):
+	if normalized.is_empty() or path == str(root.get_path()):
 		return root
-	if normalized.begins_with(str(root.name) + "/"):
+	var node := root.get_node_or_null(NodePath(normalized))
+	# A path may also start with the root's name, unless a child has that name.
+	if node == null and (normalized + "/").begins_with(str(root.name) + "/"):
 		normalized = normalized.substr(str(root.name).length() + 1)
-	return root.get_node_or_null(NodePath(normalized))
+		node = root.get_node_or_null(NodePath(normalized)) if not normalized.is_empty() else root
+	return node if node != null and (node == root or root.is_ancestor_of(node)) else null
+
+
+## Packing skips a node, and everything below it, unless the scene root owns it or an instance with
+## editable children does. A change there would be reported as done and be gone after saving.
+func _require_saved(root: Node, node: Node) -> Dictionary:
+	var current := node
+	while current != root:
+		if current.owner == null:
+			return _fail("INVALID_ARGUMENT", "'%s' was added by a script and is not saved with the scene." % _relative_path(root, current))
+		if current.owner != root and not root.is_editable_instance(current.owner):
+			return _fail("INVALID_ARGUMENT", "'%s' belongs to the instanced scene '%s'. Open that scene to edit it." % [_relative_path(root, current), current.owner.scene_file_path])
+		current = current.get_parent()
+	return {"ok": true}
+
+
+## A scene file cannot say that a node from an instanced or inherited scene was removed, moved or
+## renamed: after the next load the node would be back, or be there twice.
+func _require_own(root: Node, node: Node) -> Dictionary:
+	var saved := _require_saved(root, node)
+	if saved.ok and (node.owner != root or _is_inherited(root, node)):
+		return _fail("INVALID_ARGUMENT", "'%s' comes from an instanced or inherited scene and can only be removed, moved or renamed there." % _relative_path(root, node))
+	return saved
+
+
+## The editor does not expose what a scene inherits, but packing its root does. That takes long for a
+## large scene, so nodes known not to be inherited are answered from the last result.
+func _is_inherited(root: Node, node: Node) -> bool:
+	var path := _relative_path(root, node)
+	if _inherited_paths_root_id != root.get_instance_id() or _inherited_paths.has(path):
+		_inherited_paths_root_id = root.get_instance_id()
+		_inherited_paths = {}
+		var packed := PackedScene.new()
+		packed.pack(root)
+		var state := packed.get_state().get_base_scene_state()
+		while state != null:
+			for index in range(state.get_node_count()):
+				_inherited_paths[str(state.get_node_path(index)).trim_prefix("./")] = true
+			state = state.get_base_scene_state()
+	return _inherited_paths.has(path)
 
 
 func _relative_path(root: Node, node: Node) -> String:

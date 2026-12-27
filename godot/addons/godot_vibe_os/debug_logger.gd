@@ -4,13 +4,15 @@ const MAX_PENDING := 1000
 const MAX_MESSAGE_CHARS := 8000
 
 var _source := ""
+var _on_script_error: Callable
 var _mutex := Mutex.new()
 var _pending: Array[Dictionary] = []
 var _dropped := 0
 
 
-func _init(source: String) -> void:
+func _init(source: String, on_script_error := Callable()) -> void:
 	_source = source
+	_on_script_error = on_script_error
 
 
 func _log_message(message: String, error: bool) -> void:
@@ -51,6 +53,8 @@ func _log_error(
 		"line": maxi(0, line),
 		"function": function.left(1000),
 	})
+	if kind == "script" and _on_script_error.is_valid():
+		_on_script_error.call()
 
 
 func drain(max_items: int = 256) -> Dictionary:
@@ -67,6 +71,7 @@ func drain(max_items: int = 256) -> Dictionary:
 
 
 func _enqueue(event: Dictionary) -> void:
+	event["timestampMs"] = Time.get_ticks_msec()
 	_mutex.lock()
 	if _pending.size() >= MAX_PENDING:
 		_pending.pop_front()

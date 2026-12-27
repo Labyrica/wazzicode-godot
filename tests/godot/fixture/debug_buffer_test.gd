@@ -24,7 +24,31 @@ func _initialize() -> void:
 	if int(lagged.missedSamples) != 1:
 		_fail("Cursor-relative gap accounting must report the evicted sample to a lagged caller.")
 		return
+	# The orders in which the log and the debugger can tell that a script error stopped the game.
+	for message: String in ["Cannot call a method on a null value.", "x".repeat(9000)]:
+		for order: String in ["log print stop dump", "stop dump log", "stop log dump", "stop dump", "log stop dump continue stop dump log"]:
+			var reports := _script_errors(order.split(" "), message)
+			if reports != order.count("stop"):
+				_fail("'%s' must report each stop once, not %d errors." % [order, reports])
+				return
 	quit(0)
+
+
+func _script_errors(steps: PackedStringArray, message: String) -> int:
+	var debugger = DebuggerBridge.new()
+	for step in steps:
+		match step:
+			"log":
+				debugger._accept_event({"source": "runtime", "kind": "script", "message": message.left(8000)}, 0)
+			"print":
+				debugger._accept_event({"source": "runtime", "kind": "message", "message": "from another thread"}, 0)
+			"stop":
+				debugger._panel_breaked(true, true, message, true, 0)
+			"dump":
+				debugger._panel_stack_dump([], 0)
+			"continue":
+				debugger._panel_breaked(false, false, "", false, 0)
+	return debugger.snapshot({"maxEvents": 200}).events.filter(func(event: Dictionary) -> bool: return event.kind == "script").size()
 
 
 func _sample(cursor: int) -> Dictionary:
