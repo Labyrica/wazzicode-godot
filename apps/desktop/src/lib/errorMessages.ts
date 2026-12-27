@@ -15,8 +15,8 @@ const CLI_MISSING = [
   "enoent",
   "no such file",
   "program not found",
-  "os error 2",
-  "os error 3",
+  "os error 2)",
+  "os error 3)",
 ];
 
 export function mapErrorMessage(
@@ -61,6 +61,11 @@ export function friendlyError(
   backend?: AgentBackend,
 ): string {
   return mapErrorMessage(raw, backend ?? currentBackend()) ?? fallback;
+}
+
+/** Rust words these for people already, only with the file's full path. */
+export function attachErrorMessage(raw: string): string {
+  return `Nothing was attached: ${raw.replace(/"[^"]*[\\/]/, '"')}`;
 }
 
 export function screenshotErrorMessage(

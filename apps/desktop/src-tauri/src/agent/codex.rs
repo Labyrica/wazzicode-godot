@@ -106,8 +106,13 @@ pub fn build_args(settings: &Settings, input: &FlagInput) -> Vec<String> {
     // The MCP server, as TOML overrides — the Codex analogue of Claude's
     // `--mcp-config` + `--strict-mcp-config`. An answer-only run gets none:
     // the sandbox governs shell commands, not MCP calls, so the Godot write
-    // tools have to be withheld rather than merely sandboxed.
-    if !input.read_only {
+    // tools have to be withheld rather than merely sandboxed. The same goes for
+    // the apps of the user's ChatGPT account, which Codex offers as MCP tools
+    // even with `--ignore-user-config`.
+    if input.read_only {
+        args.push("-c".into());
+        args.push("features.apps=false".into());
+    } else {
         for kv in mcp_overrides(input.mcp_entry) {
             args.push("-c".into());
             args.push(kv);
@@ -313,9 +318,12 @@ mod tests {
         assert!(!args
             .iter()
             .any(|a| a == "--dangerously-bypass-approvals-and-sandbox"));
-        // The sandbox governs shell commands, not MCP — so the Godot tools are
-        // withheld outright.
+        // The sandbox governs shell commands, not MCP — so the Godot tools and
+        // the account's apps are withheld outright.
         assert!(!args.iter().any(|a| a.starts_with("mcp_servers.")));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-c", "features.apps=false"]));
     }
 
     #[test]

@@ -129,17 +129,7 @@ pub async fn poll_once(project: &Path, client: &reqwest::Client) -> StatusUpdate
                 serde_json::json!({}),
             )
             .await;
-            let playing = rpc_result_bool(
-                rpc(
-                    client,
-                    &url,
-                    &discovery.token,
-                    "play.status",
-                    serde_json::json!({}),
-                )
-                .await,
-                "playing",
-            );
+            let playing = rpc_result_field_bool(&response, "isPlaying");
             let importing = match filesystem {
                 RpcOutcome::Ok(value) => {
                     rpc_result_field_bool(&value, "scanning")
@@ -280,13 +270,6 @@ fn response_error(value: &serde_json::Value, status: reqwest::StatusCode) -> (St
     (code, message)
 }
 
-fn rpc_result_bool(outcome: RpcOutcome, key: &str) -> bool {
-    match outcome {
-        RpcOutcome::Ok(value) => rpc_result_field_bool(&value, key),
-        _ => false,
-    }
-}
-
 fn rpc_result_field_bool(response: &serde_json::Value, key: &str) -> bool {
     response
         .get("result")
@@ -403,6 +386,65 @@ mod tests {
         )
         .unwrap();
         assert!(read_discovery(&root).is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_poll_takes_play_mode_from_the_health_answer() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let root = std::env::temp_dir().join(format!("godot-vibe-poll-{}", nanoid::nanoid!(8)));
+        let discovery = root.join(DISCOVERY_REL);
+        std::fs::create_dir_all(discovery.parent().unwrap()).unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(
+            &discovery,
+            serde_json::json!({
+                "port": server.local_addr().unwrap().port(),
+                "token": "s".repeat(32),
+                "projectPath": root.display().to_string(),
+                "protocolVersion": "1.1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // Answers two requests and is then gone.
+        let bridge = std::thread::spawn(move || {
+            [(); 2].map(|()| {
+                let mut stream = BufReader::new(server.accept().unwrap().0);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    let line = line.trim().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length: ") {
+                        length = value.parse().unwrap();
+                    }
+                }
+                let mut request = vec![0; length];
+                stream.read_exact(&mut request).unwrap();
+                let body = r#"{"ok":true,"result":{"isPlaying":true,"importing":false}}"#;
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+                request["method"].as_str().unwrap().to_string()
+            })
+        });
+
+        let update = poll_once(&root, &reqwest::Client::new()).await;
+
+        assert_eq!(
+            bridge.join().unwrap(),
+            ["system.health", "filesystem.status"]
+        );
+        assert_eq!(update.state, BridgeState::Connected);
+        assert!(update.play_mode && !update.importing);
         let _ = std::fs::remove_dir_all(root);
     }
 

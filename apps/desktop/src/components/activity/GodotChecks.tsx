@@ -12,7 +12,7 @@ import {
   importState,
   sceneState,
 } from "@/lib/godotDiagnosticSnapshot";
-import { useChatStore } from "@/stores/useChatStore";
+import { selectActivityMessages, useChatStore } from "@/stores/useChatStore";
 import type { BridgeState } from "@/types/status";
 import { ChevronIcon, RefreshIcon } from "@/components/shell/icons";
 
@@ -35,7 +35,7 @@ export default function GodotChecks({
     active,
   );
   const submitTask = useChatStore((state) => state.submitTask);
-  const messages = useChatStore((state) => state.messages);
+  const messages = useChatStore(selectActivityMessages);
   const agentBusy = useChatStore((state) => state.running);
   const verification = useMemo(
     () => collectGodotDiagnostics(messages),

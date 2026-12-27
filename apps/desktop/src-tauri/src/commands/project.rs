@@ -90,6 +90,17 @@ pub async fn set_current_project(
     Ok(settings.clone())
 }
 
+/// The project restored at launch was not picked, so nothing has brought it up to date yet.
+/// The webview asks for this once it listens for `project:self-heal`.
+#[tauri::command]
+pub async fn heal_current_project(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    let project = state.settings.read().await.current_project.clone();
+    if let Some(project) = project.filter(|path| inspect_project(path.clone()).ok) {
+        spawn_project_self_heal(app, project);
+    }
+    Ok(())
+}
+
 pub fn ensure_project_access(project: &Path) -> AppResult<bool> {
     let file = contained_project_path(project, Path::new(".godot-vibe/config.json"))?;
     let dir = file
@@ -405,7 +416,9 @@ pub fn summarize_self_heal(value: &serde_json::Value) -> Vec<String> {
                 .pointer("/addon/to")
                 .and_then(|v| v.as_str())
                 .unwrap_or("this build");
-            repaired.push(format!("Updated the Godot addon ({from} → {to})"));
+            repaired.push(format!(
+                "Updated the Godot addon ({from} → {to}), so reload the project if Godot is open"
+            ));
         }
         match project
             .pointer("/instructions/action")
