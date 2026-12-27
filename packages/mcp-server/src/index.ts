@@ -1,12 +1,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z, ZodRawShape } from "zod";
+import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+import { z } from "zod";
 import { PRODUCT_VERSION, ToolEnvelope, err } from "@gvibe/core";
 import { BridgeClient, createHttpBridgeClient, HttpBridgeOptions, timeoutForMethod } from "@gvibe/bridge-client";
-import { ensureBrainCurrent, readKnowledgeBase, type KnowledgeBase } from "@gvibe/project-brain";
+import { ensureBrainCurrent, readKnowledgeOverview } from "@gvibe/project-brain";
 import { createMockBridgeClient } from "./mockBridge.js";
 import { allTools } from "./tools/index.js";
-import { AnyToolDef, ToolContext } from "./registry.js";
+import { ToolContext } from "./registry.js";
 import { executeTool } from "./execute.js";
 import { ToolGroupController, defaultActiveGroups } from "./groups.js";
 import { toolAnnotations, toolMeta } from "./annotations.js";
@@ -29,23 +30,21 @@ interface ImageFrame {
 
 /**
  * If the envelope carries a base64 PNG (screenshot tools), surface it as a multimodal
- * `image` content block so Claude can SEE it. The text envelope replaces the bulky base64
- * with a placeholder so the JSON view stays readable. A `frames` array (godot_capture_frames)
- * becomes one labelled text block plus one image block per returned frame, in capture order.
+ * `image` content block so Claude can SEE it, and leave the bytes out of the text. A `frames`
+ * array (godot_capture_frames) becomes one labelled text block plus one image block per
+ * returned frame, in capture order.
+ *
+ * The text leaves out `meta`, which describes our own call, unless it says that the data is made up.
  */
 function shapeContent(env: ToolEnvelope<unknown>): McpContent[] {
   const content: McpContent[] = [];
-  let textEnv: unknown = env;
+  let shownData = env.ok ? env.data : undefined;
   if (env.ok && typeof env.data === "object" && env.data !== null) {
     const data = env.data as { pngBase64?: unknown; mimeType?: unknown; frames?: unknown };
     if (typeof data.pngBase64 === "string" && data.pngBase64.length > 0) {
       const mime = typeof data.mimeType === "string" ? data.mimeType : "image/png";
       content.push({ type: "image", data: data.pngBase64, mimeType: mime });
-      const placeholder = `<base64 ${mime}, ${data.pngBase64.length} chars>`;
-      textEnv = {
-        ...env,
-        data: { ...(data as object), pngBase64: placeholder },
-      };
+      shownData = { ...data, pngBase64: undefined };
     } else if (Array.isArray(data.frames)) {
       const frames = data.frames as ImageFrame[];
       for (const frame of frames) {
@@ -54,20 +53,18 @@ function shapeContent(env: ToolEnvelope<unknown>): McpContent[] {
         if (typeof frame.label === "string") content.push({ type: "text", text: frame.label });
         content.push({ type: "image", data: frame.base64, mimeType: mime });
       }
-      textEnv = {
-        ...env,
-        data: {
-          ...(data as object),
-          frames: frames.map((frame) =>
-            typeof frame?.base64 === "string"
-              ? { ...frame, base64: `<base64 ${String(frame.mimeType ?? "image/jpeg")}, ${frame.base64.length} chars>` }
-              : frame,
-          ),
-        },
-      };
+      shownData = { ...data, frames: frames.map((frame) => ({ ...frame, base64: undefined })) };
     }
   }
-  content.push({ type: "text", text: JSON.stringify(textEnv, null, 2) });
+  content.push({
+    type: "text",
+    text: JSON.stringify({
+      ...env,
+      data: shownData,
+      warnings: env.ok && env.warnings.length > 0 ? env.warnings : undefined,
+      meta: env.meta.source === "mock" ? { source: "mock" } : undefined,
+    }),
+  });
   return content;
 }
 
@@ -77,6 +74,8 @@ export interface ServeOptions {
   bridge?: HttpBridgeOptions;
   /** If provided, the server uses this bridge instead of creating one. */
   bridgeOverride?: BridgeClient;
+  /** If provided, the server speaks over this transport instead of stdio. */
+  transport?: Transport;
 }
 
 export function buildContext(opts: ServeOptions = {}): ToolContext {
@@ -123,10 +122,12 @@ export function createServer(ctx: ToolContext): McpServer {
       async (rawArgs: unknown, extra) => {
         // Progress and elicitation belong to one in-flight call, so they never live on the
         // shared server context.
+        const progress = createProgressReporter(extra);
         const callCtx: ToolContext = {
           ...ctx,
-          progress: createProgressReporter(extra),
+          progress: progress?.report,
           confirmWrite: createWriteConfirmer(server.server, extra),
+          signal: extra.signal,
         };
         try {
           const parsed = z.object(tool.inputShape).parse(rawArgs ?? {});
@@ -144,6 +145,8 @@ export function createServer(ctx: ToolContext): McpServer {
             content: shapeContent(env),
             isError: true,
           };
+        } finally {
+          progress?.stop();
         }
       }
     );
@@ -160,33 +163,30 @@ export function createServer(ctx: ToolContext): McpServer {
 
 export async function startMcpServer(opts: ServeOptions = {}): Promise<void> {
   const ctx = buildContext(opts);
-  try {
-    await ensureBrainCurrent(ctx.projectPath);
-    const knowledge = await readKnowledgeBase(ctx.projectPath);
-    if (knowledge) ctx.projectKnowledgePrimer = renderKnowledgePrimer(knowledge);
-  } catch {
-    // Orientation/query tools surface knowledge errors without preventing MCP startup.
-  }
+  ctx.projectKnowledgePrimer = await readKnowledgePrimer(ctx.projectPath);
   const server = createServer(ctx);
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  // Only after the handshake: checking a large project takes seconds, and the client is waiting.
+  server.server.oninitialized = () => {
+    ensureBrainCurrent(ctx.projectPath).catch(() => {
+      // The orientation and query tools report project-map errors.
+    });
+  };
+  await server.connect(opts.transport ?? new StdioServerTransport());
 }
 
-function renderKnowledgePrimer(knowledge: KnowledgeBase): string {
-  const { manifest, entities } = knowledge;
-  const modules = entities
-    .filter((entity) => entity.kind === "module" && entity.scope === "first-party")
-    .map((entity) => entity.name)
-    .slice(0, 12);
-  const coverage = manifest.coverage.complete
-    ? "complete"
-    : `partial (${manifest.coverage.scanned}/${manifest.coverage.discovered} files)`;
-  return [
-    "CURRENT PROJECT MAP (generated, bounded primer)",
-    `Project: ${manifest.project.name}. Coverage: ${coverage}. Project scripts: ${manifest.coverage.counts.firstPartyScripts}.`,
-    modules.length ? `Modules: ${modules.join(", ")}.` : "Modules: none detected.",
-    "Use godot_query_project_brain for source-backed details; do not infer facts from this compact primer.",
-  ].join("\n");
+async function readKnowledgePrimer(projectPath: string): Promise<string | undefined> {
+  try {
+    const { manifest, modules } = await readKnowledgeOverview(projectPath, 8);
+    const coverage = manifest.coverage.complete
+      ? "complete"
+      : `partial ${manifest.coverage.scanned}/${manifest.coverage.discovered}`;
+    return [
+      `PROJECT MAP (generated): ${manifest.project.name}. Coverage ${coverage}, ${manifest.coverage.counts.firstPartyScripts} project scripts.`,
+      ...(modules.length ? [`Modules: ${modules.join(", ")}.`] : []),
+    ].join("\n");
+  } catch {
+    return undefined; // No usable map yet. The server must start anyway.
+  }
 }
 
 export {

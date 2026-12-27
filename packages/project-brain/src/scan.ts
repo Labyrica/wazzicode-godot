@@ -73,25 +73,23 @@ const INDEXED_EXTENSIONS = new Map<string, ProjectFileKind>([
 
 const TEXT_EXTENSIONS = new Set([".gd", ".cs", ".tscn", ".tres", ".gdshader"]);
 
-const SKIP_DIRECTORIES = new Set([
-  ".git",
-  ".godot",
-  ".godot-vibe",
-  ".idea",
-  ".vscode",
-  ".vs",
-  "node_modules",
-  "bin",
-  "obj",
-]);
+const SKIP_DIRECTORIES = new Set(["node_modules", "bin", "obj"]);
 
 interface DiscoveredFile extends ProjectFile {
   relativePath: string;
   extension: string;
   size: number;
   mtimeMs: number;
+  ctimeMs: number;
+  inode: number;
   contentDigest?: string;
 }
+
+const READ_BATCH = 32;
+/** A file written this recently could change again without its timestamps showing it. */
+const UNSETTLED_MS = 2_000;
+/** Digests this process computed, by absolute path. Every write moves ctime, which no tool can set back. */
+const knownDigests = new Map<string, { stamp: string; digest: string }>();
 
 export async function scanProject(projectPath: string, opts: ProjectScanOptions = {}): Promise<ProjectScan> {
   const cap = normalizeCap(opts.maxFiles);
@@ -163,11 +161,29 @@ export function resourcePathToAbsolute(projectPath: string, resourcePath: string
   return path.join(projectPath, ...resourcePath.slice("res://".length).split("/"));
 }
 
+/** Yields files in order. They are read a batch at a time, because a large project mostly waits for the disk. */
+export async function* readProjectFiles(
+  projectPath: string,
+  resourcePaths: string[],
+): AsyncGenerator<{ path: string; text?: string; error?: unknown }> {
+  for (let start = 0; start < resourcePaths.length; start += READ_BATCH) {
+    yield* await Promise.all(resourcePaths.slice(start, start + READ_BATCH).map(async (resourcePath) => {
+      try {
+        return { path: resourcePath, text: await fs.readFile(resourcePathToAbsolute(projectPath, resourcePath), "utf8") };
+      } catch (error) {
+        return { path: resourcePath, error };
+      }
+    }));
+  }
+}
+
+/** Follows the editor's rules for what belongs to the project. C# is built by .NET, which knows no .gdignore. */
 async function discoverFiles(
   directory: string,
   projectRoot: string,
   output: DiscoveredFile[],
   errors: ProjectScanError[],
+  outsideGodot = false,
 ): Promise<void> {
   let entries: import("node:fs").Dirent[];
   try {
@@ -176,18 +192,21 @@ async function discoverFiles(
     errors.push({ path: toResourcePath(projectRoot, directory), message: errorMessage(error) });
     return;
   }
-  entries.sort((a, b) => a.name.localeCompare(b.name));
-  for (const entry of entries) {
+  if (directory !== projectRoot) {
+    if (entries.some((entry) => entry.name === "project.godot")) return;
+    outsideGodot ||= entries.some((entry) => entry.name === ".gdignore");
+  }
+  await Promise.all(entries.map(async (entry) => {
     const absolute = path.join(directory, entry.name);
     if (entry.isDirectory()) {
-      if (SKIP_DIRECTORIES.has(entry.name) || entry.name.endsWith("~")) continue;
-      await discoverFiles(absolute, projectRoot, output, errors);
-      continue;
+      if (SKIP_DIRECTORIES.has(entry.name) || entry.name.startsWith(".") || entry.name.endsWith("~")) return;
+      await discoverFiles(absolute, projectRoot, output, errors, outsideGodot);
+      return;
     }
-    if (!entry.isFile()) continue;
+    if (!entry.isFile()) return;
     const extension = path.extname(entry.name).toLowerCase();
     const kind = INDEXED_EXTENSIONS.get(extension);
-    if (!kind) continue;
+    if (!kind || (outsideGodot && extension !== ".cs")) return;
     try {
       const stat = await fs.stat(absolute);
       const relativePath = path.relative(projectRoot, absolute).split(path.sep).join("/");
@@ -201,11 +220,13 @@ async function discoverFiles(
         extension,
         size: stat.size,
         mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        inode: stat.ino,
       });
     } catch (error) {
       errors.push({ path: toResourcePath(projectRoot, absolute), message: errorMessage(error) });
     }
-  }
+  }));
 }
 
 async function digestSelectedFiles(
@@ -213,17 +234,29 @@ async function digestSelectedFiles(
   selected: DiscoveredFile[],
   errors: ProjectScanError[],
 ): Promise<void> {
-  const textFiles = selected.filter((file) => TEXT_EXTENSIONS.has(file.extension));
-  for (let start = 0; start < textFiles.length; start += 32) {
-    await Promise.all(textFiles.slice(start, start + 32).map(async (file) => {
+  const changed = selected.filter((file) => {
+    if (!TEXT_EXTENSIONS.has(file.extension)) return false;
+    const known = knownDigests.get(path.join(projectPath, file.relativePath));
+    if (known?.stamp === stampOf(file)) file.contentDigest = known.digest;
+    return !file.contentDigest;
+  });
+  for (let start = 0; start < changed.length; start += READ_BATCH) {
+    await Promise.all(changed.slice(start, start + READ_BATCH).map(async (file) => {
+      const absolute = path.join(projectPath, file.relativePath);
+      const settled = Date.now() - Math.max(file.mtimeMs, file.ctimeMs) > UNSETTLED_MS;
       try {
-        const content = await fs.readFile(path.join(projectPath, file.relativePath));
+        const content = await fs.readFile(absolute);
         file.contentDigest = createHash("sha256").update(content).digest("hex");
+        if (settled) knownDigests.set(absolute, { stamp: stampOf(file), digest: file.contentDigest });
       } catch (error) {
         errors.push({ path: file.path, message: errorMessage(error) });
       }
     }));
   }
+}
+
+function stampOf(file: DiscoveredFile): string {
+  return `${file.size}:${file.mtimeMs}:${file.ctimeMs}:${file.inode}`;
 }
 
 async function digestProjectFile(
@@ -249,7 +282,7 @@ function sourceFingerprint(
   errors: ProjectScanError[],
 ): string {
   const hash = createHash("sha256");
-  hash.update("godot-project-brain-source-v1\n");
+  hash.update("godot-project-brain-source-v2\n");
   hash.update(`cap:${cap}\nroot:${rootExists}\nproject.godot:${projectSettingsDigest ?? "missing"}\n`);
   for (const file of [...files].sort(compareDiscovered)) {
     hash.update(`${file.path}\0${file.kind}\0${file.scope}\0${file.size}\0${file.mtimeMs}`);

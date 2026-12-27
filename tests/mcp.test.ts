@@ -171,8 +171,7 @@ describe("deterministic mock editor", () => {
       expect(envelope.data).toMatchObject({
         scenePath: "res://scenes/main.tscn",
         nodeCount: 2,
-        truncated: false,
-        root: { name: "Main", type: "Node2D" },
+        nodes: [". (Main): Node2D", "Player: CharacterBody2D"],
       });
       expect(envelope.meta.source).toBe("mock");
     }

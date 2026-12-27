@@ -527,6 +527,12 @@ describe("transport recovery", () => {
     const known = await createHttpBridgeClient({ projectPath: project, timeoutMs: 500 }).call("system.health");
     expect(known.ok).toBe(false);
     if (!known.ok) expect(known.error.code).toBe("GODOT_RELOADING");
+
+    // An editor that crashed: nothing renews its discovery, although its pid may be in use again.
+    await writeDiscovery(project, deadPort, { pid: process.pid, heartbeatAt: Date.now() - 1_000 });
+    expect(await createHttpBridgeClient({ projectPath: project }).call("system.health")).toMatchObject({ error: { code: "GODOT_RELOADING" } });
+    await writeDiscovery(project, deadPort, { pid: process.pid, heartbeatAt: Date.now() - 60_000 });
+    expect(await createHttpBridgeClient({ projectPath: project }).call("system.health")).toMatchObject({ error: { code: "GODOT_NOT_CONNECTED" } });
   });
 
   it("reports when the discovered Godot process has exited", async () => {

@@ -2,27 +2,27 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { z, type ZodRawShape } from "zod";
-import { BRIDGE_DISCOVERY_REL, PRODUCT_VERSION, PROTOCOL_VERSION, type BridgeResponse, type ToolEnvelope } from "@gvibe/core";
+import { BRIDGE_DISCOVERY_REL, PRODUCT_VERSION, PROTOCOL_VERSION, type BridgeResponse, type SelectionInspectResult, type ToolEnvelope } from "@gvibe/core";
 import { readBridgeDiscovery, redactBridgeDiscovery } from "@gvibe/bridge-client";
 import { resolveProjectPath } from "@gvibe/safety";
 import {
-  brainQueryDefaultLimit,
   ensureBrainCurrent,
   generateBrain,
-  queryBrain,
-  readKnowledgeBase,
-  type BrainGenerationResult,
+  queryKnowledgeBase,
+  type Brain,
   type KnowledgeEntityKind,
 } from "@gvibe/project-brain";
 import type { AnyToolDef, ToolDef } from "../registry.js";
-import { executeTool } from "../execute.js";
-import { projectBrainQuery, projectKnowledgeManifest } from "../knowledgeProjection.js";
-import { BRIDGE_METHODS, bridgeCall, err, ok, timed } from "./_helpers.js";
+import { executeTool, needsWholeProject } from "../execute.js";
+import { projectSelection } from "../editorProjection.js";
+import { projectBrainQuery, projectCoverage, projectKnowledgeManifest } from "../knowledgeProjection.js";
+import { BRIDGE_METHODS, bridgeCall, err, mapData, ok, timed } from "./_helpers.js";
 
 const EmptyShape = {};
 const ADDON_PLUGIN_PATH = "res://addons/godot_vibe_os/plugin.cfg";
 const RUNTIME_PROBE_AUTOLOAD_NAME = "FoundryRuntimeProbe";
-const RUNTIME_PROBE_PATH = "res://addons/godot_vibe_os/runtime_probe.gd";
+/** The editor writes the id from runtime_probe.gd.uid when the autoload is added in its own dialog. */
+const RUNTIME_PROBE_VALUES: unknown[] = ["*res://addons/godot_vibe_os/runtime_probe.gd", "*uid://bb6hvxwjtmb82"];
 
 export const godotDiagnoseConnection: ToolDef<typeof EmptyShape, unknown> = {
   name: "godot_diagnose_connection",
@@ -69,41 +69,42 @@ export const godotDiagnoseConnection: ToolDef<typeof EmptyShape, unknown> = {
 const OrientShape = { task: z.string().min(1).max(1_000).optional() };
 export const godotOrient: ToolDef<typeof OrientShape, unknown> = {
   name: "godot_orient",
-  description: "One-call session bootstrap: live Godot identity, open scenes, selection, import state, play state, git status, project-map freshness, and task-relevant project knowledge.",
+  description: "One-call session bootstrap: live Godot identity, open scenes, selection, import state, play state, git status, project-map coverage, and the project knowledge relevant to a task.",
   requires: ["godot_bridge", "filesystem", "git", "project_brain"],
   inputShape: OrientShape,
   async run(args, ctx) {
     const section = (label: string, env: ToolEnvelope<unknown>, warnings: string[]) => { if (env.ok) return env.data; warnings.push(`${label}: ${env.error.code}`); return { unavailable: env.error.code }; };
     const warnings: string[] = [];
-    const knowledge = (async () => { await ensureBrainCurrent(ctx.projectPath); const base = await readKnowledgeBase(ctx.projectPath); if (!base) throw new Error("project map unavailable"); const relevant = args.task ? await queryBrain(ctx.projectPath, { query: args.task, limit: 6 }) : undefined; return { exists: true, ageMs: Date.now() - base.manifest.generatedAt, stale: base.manifest.dirty.value, manifest: projectKnowledgeManifest(base.manifest), relevant: relevant ? projectBrainQuery(relevant, { knowledge: base, queryLimit: 6 }) : undefined }; })().catch((error) => ({ exists: false, unavailable: error instanceof Error ? error.message : String(error) }));
+    const knowledge = (async () => { const { knowledgeBase: base } = await ensureBrainCurrent(ctx.projectPath); const relevant = args.task ? queryKnowledgeBase(base, { query: args.task, limit: 6 }) : undefined; return { ...projectKnowledgeManifest(base.manifest), relevant: relevant && projectBrainQuery(relevant) }; })().catch((error: unknown) => ({ unavailable: error instanceof Error ? error.message : String(error) }));
     const [summary, scenes, selection, filesystem, playing, git, brain] = await Promise.all([
       bridgeCall(ctx.bridge, BRIDGE_METHODS.systemSummary), bridgeCall(ctx.bridge, BRIDGE_METHODS.sceneGetOpenScenes),
-      bridgeCall(ctx.bridge, BRIDGE_METHODS.selectionInspect, { includeProperties: false }), bridgeCall(ctx.bridge, BRIDGE_METHODS.filesystemStatus),
+      bridgeCall<SelectionInspectResult>(ctx.bridge, BRIDGE_METHODS.selectionInspect, { includeProperties: false }).then((env) => mapData(env, projectSelection)), bridgeCall(ctx.bridge, BRIDGE_METHODS.filesystemStatus),
       bridgeCall(ctx.bridge, BRIDGE_METHODS.playStatus), runGitStatus(ctx.projectPath), knowledge,
     ]);
     if (!summary.ok) warnings.push("Godot bridge is not reachable; open this project in the editor with the addon enabled.");
-    if (!brain.exists) warnings.push(`Project map unavailable: ${"unavailable" in brain ? brain.unavailable : "unknown error"}`);
+    if ("unavailable" in brain) warnings.push(`Project map unavailable: ${brain.unavailable}`);
     return ok({ bridgeReachable: summary.ok, summary: section("summary", summary, warnings), openScenes: section("openScenes", scenes, warnings), selection: section("selection", selection, warnings), filesystem: section("filesystem", filesystem, warnings), play: section("play", playing, warnings), git, brain }, { source: ctx.bridge.source, durationMs: 0 }, warnings);
   },
 };
 
 const BrainShape = { write: z.boolean().optional(), detailLevel: z.enum(["summary", "normal", "full"]).optional() };
-export const godotGenerateProjectBrain: ToolDef<typeof BrainShape, BrainGenerationResult> = {
+interface GenerateBrainOutput { engine: Brain["engine"]; manifest: ReturnType<typeof projectKnowledgeManifest>; written: string[] }
+export const godotGenerateProjectBrain: ToolDef<typeof BrainShape, GenerateBrainOutput> = {
   name: "godot_generate_project_brain",
-  description: "Rebuilds the bounded, source-backed Godot project map: project settings, addons, scenes, resources, GDScript classes/signals/exports/functions, shaders, and dependency relationships.",
+  description: "Rebuilds the source-backed Godot project map (settings, addons, scenes, resources, GDScript classes/signals/exports/functions, shaders, dependencies) and reports its coverage. Read it with godot_query_project_brain.",
   requires: ["filesystem", "project_brain"],
   inputShape: BrainShape,
-  async run(args, ctx) { try { const { result, durationMs } = await timed(() => generateBrain({ projectPath: ctx.projectPath, write: args.write ?? true })); return ok(result, { source: "project_brain", durationMs, detailLevel: args.detailLevel, projectPath: ctx.projectPath }); } catch (error) { return err("INTERNAL_ERROR", `Project-map generation failed: ${error instanceof Error ? error.message : String(error)}`, { source: "project_brain" }); } },
+  async run(args, ctx) { try { const { result, durationMs } = await timed(() => generateBrain({ projectPath: ctx.projectPath, write: args.write ?? true })); return ok({ engine: result.brain.engine, manifest: projectKnowledgeManifest(result.knowledgeBase.manifest), written: result.written }, { source: "project_brain", durationMs, detailLevel: args.detailLevel, projectPath: ctx.projectPath }); } catch (error) { return err("INTERNAL_ERROR", `Project-map generation failed: ${error instanceof Error ? error.message : String(error)}`, { source: "project_brain" }); } },
 };
 
 const ENTITY_KINDS = ["project", "addon", "scene", "resource", "script", "class", "module", "shader"] as const;
 const QueryShape = { query: z.string().min(1).max(2_000), kinds: z.array(z.enum(ENTITY_KINDS)).optional(), limit: z.number().int().min(1).max(20).optional() };
 export const godotQueryProjectBrain: ToolDef<typeof QueryShape, unknown> = {
   name: "godot_query_project_brain",
-  description: "Answers one focused Godot architecture, ownership, class, signal, scene, resource, addon, or dependency question from a maintained provenance-bearing project map.",
+  description: "Answers one question about this project's architecture, ownership, classes, signals, scenes, resources, addons, or dependencies from its current source files. For exact lists ask 'X dependents', 'X dependencies', 'classes extending X', or 'scripts in the X folder': matchedBy is then 'relations', while 'text' means closest matches. Open the named file before editing it.",
   requires: ["filesystem", "project_brain"],
   inputShape: QueryShape,
-  async run(args, ctx) { try { const { result, durationMs } = await timed(async () => { const limit = args.limit ?? brainQueryDefaultLimit(args.query); await ensureBrainCurrent(ctx.projectPath); const [query, knowledge] = await Promise.all([queryBrain(ctx.projectPath, { query: args.query, kinds: args.kinds as KnowledgeEntityKind[] | undefined, limit }), readKnowledgeBase(ctx.projectPath)]); if (!knowledge) throw new Error("project map unavailable after refresh"); return { result: projectBrainQuery(query, { knowledge, queryLimit: limit }), manifest: projectKnowledgeManifest(knowledge.manifest) }; }); return ok(result, { source: "project_brain", durationMs, projectPath: ctx.projectPath }); } catch (error) { return err("INTERNAL_ERROR", `Project-map query failed: ${error instanceof Error ? error.message : String(error)}`, { source: "project_brain" }); } },
+  async run(args, ctx) { try { const { result, durationMs } = await timed(async () => { const { knowledgeBase } = await ensureBrainCurrent(ctx.projectPath); const query = queryKnowledgeBase(knowledgeBase, { query: args.query, kinds: args.kinds as KnowledgeEntityKind[] | undefined, limit: args.limit }); const { coverage } = knowledgeBase.manifest; return { ...projectBrainQuery(query), ...(coverage.complete ? {} : projectCoverage(coverage)) }; }); return ok(result, { source: "project_brain", durationMs, projectPath: ctx.projectPath }); } catch (error) { return err("INTERNAL_ERROR", `Project-map query failed: ${error instanceof Error ? error.message : String(error)}`, { source: "project_brain" }); } },
 };
 
 const BatchShape = { operations: z.array(z.object({ tool: z.string(), args: z.record(z.string(), z.unknown()).optional() })).min(1).max(50), stopOnError: z.boolean().optional() };
@@ -111,10 +112,15 @@ export const godotBatch: ToolDef<typeof BatchShape, unknown> = {
   name: "godot_batch",
   description: "Runs an ordered Godot tool plan in one round trip. Every nested write still passes through the same safety gate, snapshot, and action log.",
   requires: ["godot_bridge"],
+  // Held across the whole batch, or another agent's write could land between two operations.
+  exclusive: (args, ctx) => args.operations.some((op) => {
+    const tool = ctx.tools?.find((candidate) => candidate.name === op.tool);
+    return tool !== undefined && tool.name !== "godot_batch" && (tool.write === true || needsWholeProject(tool, op.args ?? {}, ctx));
+  }),
   inputShape: BatchShape,
   async run(args, ctx) {
     const results: Array<Record<string, unknown>> = []; let allOk = true;
-    for (let index = 0; index < args.operations.length; index++) { const op = args.operations[index]; if (op.tool === "godot_batch") { allOk = false; results.push({ index, tool: op.tool, ok: false, error: { code: "INVALID_ARGUMENT", message: "godot_batch cannot be nested." } }); if (args.stopOnError ?? true) break; continue; } const tool = (ctx.tools ?? []).find((candidate) => candidate.name === op.tool); if (!tool) { allOk = false; results.push({ index, tool: op.tool, ok: false, error: { code: "INVALID_ARGUMENT", message: `Unknown tool '${op.tool}'.` } }); if (args.stopOnError ?? true) break; continue; } let parsed: Record<string, unknown>; try { parsed = z.object(tool.inputShape as ZodRawShape).parse(op.args ?? {}); } catch (error) { allOk = false; results.push({ index, tool: op.tool, ok: false, error: { code: "INVALID_ARGUMENT", message: error instanceof Error ? error.message : String(error) } }); if (args.stopOnError ?? true) break; continue; } const env = await executeTool(tool as AnyToolDef, parsed, ctx); results.push(env.ok ? { index, tool: op.tool, ok: true, data: env.data } : { index, tool: op.tool, ok: false, error: env.error }); if (!env.ok) { allOk = false; if (args.stopOnError ?? true) break; } }
+    for (let index = 0; index < args.operations.length; index++) { ctx.signal?.throwIfAborted(); const op = args.operations[index]; if (op.tool === "godot_batch") { allOk = false; results.push({ index, tool: op.tool, ok: false, error: { code: "INVALID_ARGUMENT", message: "godot_batch cannot be nested." } }); if (args.stopOnError ?? true) break; continue; } const tool = (ctx.tools ?? []).find((candidate) => candidate.name === op.tool); if (!tool) { allOk = false; results.push({ index, tool: op.tool, ok: false, error: { code: "INVALID_ARGUMENT", message: `Unknown tool '${op.tool}'.` } }); if (args.stopOnError ?? true) break; continue; } let parsed: Record<string, unknown>; try { parsed = z.object(tool.inputShape as ZodRawShape).parse(op.args ?? {}); } catch (error) { allOk = false; results.push({ index, tool: op.tool, ok: false, error: { code: "INVALID_ARGUMENT", message: error instanceof Error ? error.message : String(error) } }); if (args.stopOnError ?? true) break; continue; } const env = await executeTool(tool as AnyToolDef, parsed, ctx); results.push(env.ok ? { index, tool: op.tool, ok: true, data: env.data } : { index, tool: op.tool, ok: false, error: env.error }); if (!env.ok) { allOk = false; if (args.stopOnError ?? true) break; } }
     return ok({ allOk, ranCount: results.length, total: args.operations.length, results }, { source: ctx.bridge.source, durationMs: 0 }, allOk ? [] : ["One or more batch operations failed."]);
   },
 };
@@ -145,7 +151,24 @@ function isRuntimeProbeEnabled(contents: string): boolean {
   const body = contents.slice(start, next.exec(contents)?.index ?? contents.length);
   const assignment = new RegExp(`^[ \\t]*${RUNTIME_PROBE_AUTOLOAD_NAME}[ \\t]*=[ \\t]*(.+?)[ \\t]*(?:[;#].*)?\\r?$`, "m").exec(body);
   if (!assignment) return false;
-  try { return JSON.parse(assignment[1]) === `*${RUNTIME_PROBE_PATH}`; } catch { return false; }
+  try { return RUNTIME_PROBE_VALUES.includes(JSON.parse(assignment[1])); } catch { return false; }
 }
 function nextConnectionAction(project: boolean, addon: boolean, enabled: boolean, runtimeProbeConfigured: boolean, state: string): string { if (!project) return "Point GVIBE_PROJECT at a directory containing project.godot."; if (!addon) return "Run gvibe install-addon, then open the project in Godot."; if (!enabled) return "Enable Godot Vibe OS under Project > Project Settings > Plugins."; if (!runtimeProbeConfigured) return "Re-run gvibe install-addon to configure FoundryRuntimeProbe, then restart Godot."; if (state !== "connected") return "Open this project in Godot and wait for addon discovery."; return "No connection repair is needed."; }
-function runGitStatus(cwd: string): Promise<unknown> { return new Promise((resolve) => execFile("git", ["-C", cwd, "status", "--porcelain=v1", "--branch"], { encoding: "utf8" }, (error, stdout) => { if (error) { resolve({ isGitRepo: false }); return; } const lines = stdout.split(/\r?\n/).filter(Boolean); resolve({ isGitRepo: true, branch: lines[0]?.replace(/^## /, "") ?? "", clean: lines.length === 1, changes: lines.slice(1, 101) }); })); }
+const MAX_LISTED_CHANGES = 50;
+function runGitStatus(cwd: string): Promise<unknown> {
+  return new Promise((resolve) => execFile(
+    "git",
+    // Without optional locks: this must not make a commit fail that the app or the user runs meanwhile.
+    ["--no-optional-locks", "-C", cwd, "status", "--porcelain=v1", "--branch"],
+    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } },
+    (error, stdout) => {
+      if (error) {
+        resolve({ isGitRepo: false, ...(/not a git repository/i.test(error.message) ? {} : { unavailable: error.message.slice(0, 300) }) });
+        return;
+      }
+      const [branch = "", ...changes] = stdout.split(/\r?\n/).filter(Boolean);
+      const omitted = changes.length - MAX_LISTED_CHANGES;
+      resolve({ isGitRepo: true, branch: branch.replace(/^## /, ""), clean: changes.length === 0, changes: changes.slice(0, MAX_LISTED_CHANGES), ...(omitted > 0 ? { changesOmitted: omitted } : {}) });
+    },
+  ));
+}

@@ -10,11 +10,15 @@ import {
   withProjectWriteLock,
 } from "@gvibe/safety";
 import { AnyToolDef, ToolContext } from "./registry.js";
+import { reportProgress } from "./progress.js";
 
 /**
  * Execute a tool with the full safety contract applied. Write tools are gated by safetyMode /
  * per-target flags, optionally snapshotted, and recorded to the action log. Non-write tools (and
  * mock-backed writes) use the same contract. This is also used by godot_batch.
+ *
+ * Writes and exclusive tools hold the project write lock for the whole call. The lock is
+ * re-entrant, so the operations of a batch run inside the batch's own hold.
  */
 export async function executeTool(
   tool: AnyToolDef,
@@ -22,13 +26,19 @@ export async function executeTool(
   ctx: ToolContext,
   options: { writeLock?: ProjectWriteLockOptions } = {},
 ): Promise<ToolEnvelope<unknown>> {
-  if (tool.write) {
+  if (tool.write || needsWholeProject(tool, args, ctx)) {
     let env: ToolEnvelope<unknown>;
+    const waiting = setTimeout(() => {
+      reportProgress(ctx, 0, "Waiting for another change to this project to finish…");
+    }, 1_000);
     try {
       env = await withProjectWriteLock(
         ctx.projectPath,
-        () => runGatedWrite(tool, args, ctx),
-        { operation: tool.name, ...options.writeLock },
+        () => {
+          clearTimeout(waiting);
+          return tool.write ? runGatedWrite(tool, args, ctx) : tool.run(args as never, ctx);
+        },
+        { operation: tool.name, signal: ctx.signal, ...options.writeLock },
       );
     } catch (error) {
       if (!(error instanceof ProjectWriteLockError)) throw error;
@@ -39,13 +49,20 @@ export async function executeTool(
         { source: ctx.bridge.source },
         details,
       );
+    } finally {
+      clearTimeout(waiting);
     }
-    if (env.ok && shouldInvalidateKnowledge(tool, args, env.data)) {
+    if (tool.write && env.ok && shouldInvalidateKnowledge(tool, args, env.data)) {
       await safeMarkKnowledgeDirty(ctx.projectPath, describeKnowledgeChange(tool, args));
     }
     return env;
   }
   return tool.run(args as never, ctx);
+}
+
+/** Whether a tool that is not a gated write still needs every other writer kept out. */
+export function needsWholeProject(tool: AnyToolDef, args: Record<string, unknown>, ctx: ToolContext): boolean {
+  return typeof tool.exclusive === "function" ? tool.exclusive(args as never, ctx) : tool.exclusive === true;
 }
 
 async function runGatedWrite(

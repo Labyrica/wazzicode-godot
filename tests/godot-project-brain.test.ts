@@ -6,11 +6,15 @@ import {
   detectGodotProject,
   ensureBrainCurrent,
   generateBrain,
+  markBrainDirty,
+  parseCSharp,
   parseGDScript,
   parseGodotResourceDependencies,
   queryBrain,
   readKnowledgeBase,
+  readKnowledgeOverview,
   scanProject,
+  withKnowledgeProjectLock,
 } from "@gvibe/project-brain";
 
 describe("Godot project detection and scanning", () => {
@@ -59,6 +63,20 @@ describe("Godot project detection and scanning", () => {
       expect(bounded.scripts).toHaveLength(3);
       expect(bounded.coverage).toMatchObject({ scanned: 3, truncated: true, complete: false });
       expect(bounded.coverage.discovered).toBeGreaterThan(3);
+    });
+  });
+
+  it("leaves out what the editor ignores, but keeps the C# that .NET still builds", async () => {
+    await withGodotProject(async (projectPath) => {
+      await write(projectPath, "docs/.gdignore", "");
+      await write(projectPath, "docs/example.gd", "extends Node\n");
+      await write(projectPath, "docs/nested/more.tscn", "[gd_scene format=3]\n");
+      await write(projectPath, "docs/core/Rules.cs", "class Rules { }\n");
+      await write(projectPath, "demo/project.godot", "config_version=5\n");
+      await write(projectPath, "demo/demo.gd", "extends Node\n");
+      await write(projectPath, ".tools/build.gd", "extends SceneTree\n");
+      const { files } = await scanProject(projectPath);
+      expect(files.map((file) => file.path).filter((file) => /docs|demo|tools/.test(file))).toEqual(["res://docs/core/Rules.cs"]);
     });
   });
 
@@ -116,6 +134,78 @@ describe("Godot source parsing", () => {
     expect(parsed.dependencies).toEqual([
       { path: "res://scenes/enemy.tscn", loader: "preload", line: 6 },
     ]);
+  });
+
+  it("reads every way the editor accepts to write a declaration", () => {
+    const parsed = parseGDScript("res://actors/boss.gd", [
+      '"""',
+      "class_name NotThis",
+      "func not_this():",
+      '"""',
+      '@tool @icon("res://boss (1).svg") class_name Boss extends "../enemy.gd".Phase # trailing',
+      "signal phase_changed(",
+      "\tfrom: int, # old",
+      "\tto: int,",
+      ")",
+      '@export_group("Stats")',
+      "var internal := 1",
+      "@export var speed := 5.0",
+      "@export var hp: int: set = set_hp",
+      "@export",
+      "var drops: Dictionary[String, Array] = {}",
+      "func attack(",
+      "\t\ttarget: Node,",
+      '\t\tlabel: String = ")",',
+      ") -> void:",
+      "\tpass",
+      '@rpc("any_peer") func sync(id: int) -> void: print(id)',
+      "@abstract func defend() -> void",
+      'var text := "first',
+      "func not_this_either():",
+      '"',
+      "class Inner:",
+      "\textends Resource",
+      "\tfunc nested() -> int: return 1",
+    ].join("\r\n"));
+
+    expect(parsed).toMatchObject({ className: "Boss", classNameLine: 5, extends: "res://enemy.gd", extendsLine: 5, tool: true });
+    expect(parsed.signals).toEqual([{ name: "phase_changed", signature: "signal phase_changed(from: int, to: int)", line: 6 }]);
+    expect(parsed.exports).toEqual([
+      { name: "speed", type: undefined, annotation: "@export", line: 12 },
+      { name: "hp", type: "int", annotation: "@export", line: 13 },
+      { name: "drops", type: "Dictionary[String, Array]", annotation: "@export", line: 14 },
+    ]);
+    expect(parsed.functions).toEqual([
+      { name: "attack", signature: 'func attack(target: Node, label: String = ")") -> void:', line: 16 },
+      { name: "sync", signature: "func sync(id: int) -> void:", line: 21 },
+      { name: "defend", signature: "func defend() -> void", line: 22 },
+      { name: "nested", signature: "func nested() -> int:", line: 28 },
+    ]);
+  });
+
+  it("still reads the rest of a script with an unclosed bracket", () => {
+    const parsed = parseGDScript("res://draft.gd", "extends Node\nfunc broken() -> void:\n\tprint((1\nfunc after() -> void:\n\tpass\n");
+    expect(parsed.functions.map((fn) => fn.name)).toEqual(["broken", "after"]);
+  });
+
+  it("resolves paths from the script's folder and records those it only mentions", () => {
+    const parsed = parseGDScript("res://ui/menus/title.gd", [
+      "extends Control",
+      'const Row = preload("../row.tscn")',
+      'var theme_file := load("res://ui/theme.tres")',
+      'func start() -> void: get_tree().change_scene_to_file("res://levels/city.tscn")',
+      'func log_it() -> void: print("see res://not/a/path.gd", "res://levels/")',
+    ].join("\n"));
+    expect(parsed.dependencies).toEqual([
+      { path: "res://ui/row.tscn", loader: "preload", line: 2 },
+      { path: "res://ui/theme.tres", loader: "load", line: 3 },
+      { path: "res://levels/city.tscn", loader: "path", line: 4 },
+    ]);
+  });
+
+  it("reports the line of every C# class", () => {
+    const parsed = parseCSharp("res://Net.cs", "class First { }\n\nclass Second : First { } class Third { }\n\n\nclass Fourth { }\n");
+    expect(parsed.classes.map(({ name, line }) => [name, line])).toEqual([["First", 1], ["Second", 3], ["Third", 3], ["Fourth", 6]]);
   });
 
   it("distinguishes packed-scene instances from ordinary ext_resource references", () => {
@@ -218,6 +308,149 @@ describe("Godot project knowledge graph", () => {
       expect(changed).toMatchObject({ refreshed: true, reason: "changed" });
       expect(changed.knowledgeBase.entities.some((entity) => entity.name === "SaveCoordinator")).toBe(true);
       expect(changed.knowledgeBase.entities.some((entity) => entity.name === "SaveManager")).toBe(false);
+    });
+  });
+
+  it("connects scripts to the classes, autoloads and paths they use", async () => {
+    await withGodotProject(async (projectPath) => {
+      await write(projectPath, "scripts/shop.gd", [
+        "class_name Shop extends Node",
+        'var customer: PlayerController # talks to SaveManager',
+        "class Local: pass",
+        "enum State { NetPeer }",
+        "func close() -> void:",
+        "\tLocal.new()",
+        '\tprint("Shopkeeper", $Shopkeeper, State.NetPeer)',
+        '\tget_tree().change_scene_to_file("res://scenes/main.tscn")',
+      ].join("\n"));
+      await write(projectPath, "scripts/local.gd", "class_name Local extends Node\n");
+      await write(projectPath, "scripts/shopkeeper.gd", "class_name Shopkeeper extends Node\nfunc _ready() -> void: SaveManager.save_game()\n");
+      await generateBrain({ projectPath, write: true });
+
+      const users = async (query: string) => {
+        const result = await queryBrain(projectPath, { query });
+        expect(result.matchedBy).toBe("relations");
+        return result.matches.map(({ entity }) => entity.name);
+      };
+      expect(await users("PlayerController dependents")).toEqual(["Shop", "main"]);
+      expect(await users("What uses SaveManager?")).toEqual(["Shopkeeper", "Signal & Steel"]);
+      expect(await users("who loads scenes/main.tscn")).toEqual(["Shop"]);
+      expect(await users("Local dependents")).toEqual([]);
+      expect(await users("Shopkeeper dependents")).toEqual([]);
+      expect(new Set(await users("Shop dependencies"))).toEqual(new Set(["Node", "PlayerController", "main"]));
+    });
+  });
+
+  it("follows uid:// references once the editor has saved the project's ids", async () => {
+    await withGodotProject(async (projectPath) => {
+      const settings = path.join(projectPath, "project.godot");
+      await fs.writeFile(settings, (await fs.readFile(settings, "utf8"))
+        .replace("res://scenes/main.tscn", "uid://c4y0q2lm8xk3a")
+        .replace("*res://scripts/save_manager.gd", "*uid://d0anpkktpnvcx"), "utf8");
+      await write(projectPath, "scripts/loader.gd", 'class_name Loader extends Node\nconst Main = preload("uid://c4y0q2lm8xk3a")\n');
+      await generateBrain({ projectPath, write: true });
+      expect((await detectGodotProject(projectPath)).mainScene).toBe("uid://c4y0q2lm8xk3a");
+      expect(await ensureBrainCurrent(projectPath)).toMatchObject({ reason: "current" });
+
+      // Ids and texts as Godot 4.7.1 pairs them.
+      await delay(20);
+      await write(projectPath, ".godot/uid_cache.bin", uidCache([
+        [6859410832221758952n, "res://scenes/main.tscn"],
+        [8914799791410049255n, "res://scripts/save_manager.gd"],
+      ]));
+      expect(await detectGodotProject(projectPath)).toMatchObject({
+        mainScene: "res://scenes/main.tscn",
+        autoloads: [{ name: "SaveManager", path: "res://scripts/save_manager.gd", singleton: true }],
+      });
+      const refreshed = await ensureBrainCurrent(projectPath);
+      expect(refreshed.reason).toBe("changed");
+      expect(refreshed.knowledgeBase.entities.filter((entity) => entity.path?.startsWith("uid://"))).toEqual([]);
+      const { matches } = await queryBrain(projectPath, { query: "main.tscn dependents" });
+      expect(matches.map(({ entity }) => entity.name)).toEqual(["Loader"]);
+      expect(await ensureBrainCurrent(projectPath)).toMatchObject({ reason: "current" });
+    });
+  });
+
+  it("clears a dirty mark without rebuilding a map whose sources did not change", async () => {
+    await withGodotProject(async (projectPath) => {
+      const { knowledgeBase: generated } = await generateBrain({ projectPath, write: true });
+      await markBrainDirty(projectPath, "godot_create_node");
+      expect((await readKnowledgeBase(projectPath))?.manifest.dirty.value).toBe(true);
+      expect(await ensureBrainCurrent(projectPath)).toMatchObject({
+        refreshed: false,
+        written: [],
+        knowledgeBase: { manifest: { generatedAt: generated.manifest.generatedAt, dirty: { value: false, reasons: [] } } },
+      });
+      expect((await readKnowledgeBase(projectPath))?.manifest.dirty.value).toBe(false);
+
+      await markBrainDirty(projectPath, "godot_create_script");
+      await write(projectPath, "scripts/late.gd", "class_name LateArrival\nextends Node\n");
+      expect(await ensureBrainCurrent(projectPath)).toMatchObject({ refreshed: true, reason: "changed" });
+    });
+  });
+
+  it("recovers the map's lock from an owner whose pid now belongs to another process", async () => {
+    await withGodotProject(async (projectPath) => {
+      await write(projectPath, ".godot-vibe/brain.lock/owner.json", JSON.stringify({
+        pid: process.ppid, hostname: os.hostname(), createdAt: 1, token: "a-token-from-a-crashed-process",
+      }));
+      const run = withKnowledgeProjectLock(projectPath, async () => "ran", { staleMs: 200, timeoutMs: 10_000 });
+      await expect(run).resolves.toBe("ran");
+    });
+  });
+
+  it("shares one check between callers that ask together, and never answers from before an edit", async () => {
+    await withGodotProject(async (projectPath) => {
+      await generateBrain({ projectPath, write: true });
+      const [first, second, third] = await Promise.all([
+        ensureBrainCurrent(projectPath), ensureBrainCurrent(projectPath), ensureBrainCurrent(projectPath),
+      ]);
+      expect(second).toBe(first);
+      expect(third).toBe(first);
+
+      const running = ensureBrainCurrent(projectPath);
+      await write(projectPath, "scripts/late.gd", "class_name LateArrival\nextends Node\n");
+      const { knowledgeBase } = await ensureBrainCurrent(projectPath);
+      expect(knowledgeBase.entities.some((entity) => entity.name === "LateArrival")).toBe(true);
+      await running;
+    });
+  });
+
+  it("notices an edit that keeps a file's size and modification time", async () => {
+    await withGodotProject(async (projectPath) => {
+      const file = path.join(projectPath, "scripts/save_manager.gd");
+      const before = await fs.stat(file);
+      await delay(2_100); // Only settled files are remembered between scans.
+      await generateBrain({ projectPath, write: true });
+      expect(await ensureBrainCurrent(projectPath)).toMatchObject({ reason: "current" });
+
+      await fs.writeFile(file, (await fs.readFile(file, "utf8")).replace("SaveManager", "LoadManager"), "utf8");
+      await fs.utimes(file, before.atime, before.mtime);
+      const { reason, knowledgeBase } = await ensureBrainCurrent(projectPath);
+      expect(reason).toBe("changed");
+      expect(knowledgeBase.entities.some((entity) => entity.name === "LoadManager")).toBe(true);
+    });
+  });
+
+  it("lists the project's own classes and top folders before anything from an addon", async () => {
+    await withGodotProject(async (projectPath) => {
+      for (let index = 0; index < 90; index++) {
+        await write(projectPath, `addons/vendor/part_${index}/tool.gd`, `class_name Vendor${index}\nextends Node\n`);
+      }
+      await write(projectPath, "actors/enemies/bosses/boss.gd", "class_name Boss\nextends Node\n");
+      await generateBrain({ projectPath, write: true });
+
+      const index = await fs.readFile(path.join(projectPath, ".godot-vibe/brain/index.md"), "utf8");
+      const classes = index.slice(index.indexOf("## Global classes"), index.indexOf("## Scenes")).split("\n").filter((line) => line.startsWith("- `"));
+      expect(classes.slice(0, 4)).toEqual([
+        "- `res://actors/enemies/bosses/boss.gd`",
+        "- `res://scripts/player_controller.gd`",
+        "- `res://scripts/save_manager.gd`",
+        expect.stringContaining("res://addons/vendor/"),
+      ]);
+      const { manifest, modules } = await readKnowledgeOverview(projectPath, 6);
+      expect(manifest.project.name).toBe("Signal & Steel");
+      expect(modules).toEqual(["actors", "data", "scenes", "scripts", "shaders", "enemies"]);
     });
   });
 
@@ -325,7 +558,22 @@ async function writeFixture(projectPath: string): Promise<void> {
   await write(projectPath, "shaders/hit_flash.gdshader", "shader_type canvas_item;\n");
 }
 
-async function write(projectPath: string, relativePath: string, contents: string): Promise<void> {
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function uidCache(entries: Array<[bigint, string]>): Buffer {
+  const count = Buffer.alloc(4);
+  count.writeUInt32LE(entries.length);
+  return Buffer.concat([count, ...entries.flatMap(([id, resourcePath]) => {
+    const head = Buffer.alloc(12);
+    head.writeBigUInt64LE(id);
+    head.writeUInt32LE(Buffer.byteLength(resourcePath), 8);
+    return [head, Buffer.from(resourcePath)];
+  })]);
+}
+
+async function write(projectPath: string, relativePath: string, contents: string | Buffer): Promise<void> {
   const destination = path.join(projectPath, relativePath);
   await fs.mkdir(path.dirname(destination), { recursive: true });
   await fs.writeFile(destination, contents, "utf8");

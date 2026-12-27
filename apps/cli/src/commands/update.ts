@@ -53,7 +53,8 @@ export async function runUpdate(options: GlobalOptions, parsed: ParsedArgs): Pro
     } else {
       // The installer is idempotent (recursive copy + project.godot reconciliation), so
       // re-running it *is* the update — no separate upgrade path to keep in sync.
-      const installed = await runInstallAddon({ ...options, json: true }, { ...parsed, flags: {} });
+      const installed = await runInstallAddon({ ...options, json: true }, { ...parsed, flags: {} })
+        .catch((error: unknown): CommandResult => ({ exitCode: 1, stderr: error instanceof Error ? error.message : String(error) }));
       if (installed.exitCode === 0) {
         report.addon.action = "updated";
         report.addon.to = (await readAddonVersion(path.join(project, ADDON_RELATIVE))) ?? PRODUCT_VERSION;
@@ -68,16 +69,10 @@ export async function runUpdate(options: GlobalOptions, parsed: ParsedArgs): Pro
 
   // --- agent instructions -------------------------------------------------
   try {
-    if (dryRun) {
-      const claude = await fs.readFile(path.join(project, "CLAUDE.md"), "utf8").catch(() => null);
-      report.instructions.action =
-        claude === null ? "created" : claude.includes("godot_query_project_brain") ? "current" : "updated";
-    } else {
-      const refreshed = await refreshAgentBlocks(project);
-      // "current" only when every file was already what we would have written.
-      report.instructions.action =
-        refreshed.find((entry) => entry.action !== "current")?.action ?? "current";
-    }
+    const refreshed = await refreshAgentBlocks(project, { dryRun });
+    // "current" only when every file was already what we would have written.
+    report.instructions.action =
+      refreshed.find((entry) => entry.action !== "current")?.action ?? "current";
   } catch (error) {
     report.instructions.action = "failed";
     report.instructions.detail = error instanceof Error ? error.message : String(error);

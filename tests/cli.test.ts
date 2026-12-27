@@ -1,8 +1,8 @@
-import { access, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { BRIDGE_DISCOVERY_REL, PROTOCOL_VERSION } from "@gvibe/core";
+import { BRIDGE_DISCOVERY_REL, PRODUCT_VERSION, PROTOCOL_VERSION } from "@gvibe/core";
 import {
   dispatch,
   runBrain,
@@ -16,7 +16,12 @@ import {
 import { markBrainDirty } from "@gvibe/project-brain";
 import { createSnapshot, readActions } from "@gvibe/safety";
 import { asGlobal, parseArgs, type GlobalOptions, type ParsedArgs } from "../apps/cli/src/options.js";
-import { enableAddonInProjectFile, isAddonEnabledInProjectFile } from "../apps/cli/src/commands/installAddon.js";
+import {
+  enableAddonInProjectFile,
+  isAddonEnabledInProjectFile,
+  isRuntimeProbeAutoloadConfigured,
+  RUNTIME_PROBE_AUTOLOAD_UID,
+} from "../apps/cli/src/commands/installAddon.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -273,6 +278,21 @@ describe("gvibe install-addon", () => {
     expect(projectFile.match(/^FoundryRuntimeProbe="\*res:\/\/addons\/godot_vibe_os\/runtime_probe\.gd"$/gm)).toHaveLength(1);
   });
 
+  it("accepts the runtime probe in the uid:// form that the editor's autoload dialog writes", async () => {
+    const shipped = await readFile(path.resolve("godot/addons/godot_vibe_os/runtime_probe.gd.uid"), "utf8");
+    expect(shipped.trim()).toBe(RUNTIME_PROBE_AUTOLOAD_UID);
+    const project = await godotProject();
+    const projectFilePath = path.join(project, "project.godot");
+    await writeFile(projectFilePath, `${await readFile(projectFilePath, "utf8")}\n[autoload]\n\nFoundryRuntimeProbe="*${shipped.trim()}"\n`, "utf8");
+
+    const result = await runInstallAddon(options(project), parsed("install-addon", { source: await addonSource() }));
+
+    expect(result).toMatchObject({ exitCode: 0 });
+    const contents = await readFile(projectFilePath, "utf8");
+    expect(contents.match(/^FoundryRuntimeProbe=/gm)).toHaveLength(1);
+    expect(isRuntimeProbeAutoloadConfigured(contents)).toBe(true);
+  });
+
   it("rejects a conflicting runtime probe autoload before copying or mutating the project", async () => {
     const project = await godotProject();
     const projectFilePath = path.join(project, "project.godot");
@@ -358,6 +378,53 @@ describe("gvibe install-addon", () => {
     const result = await runInstallAddon(options(project), parsed("install-addon", { source }));
     expect(result).toMatchObject({ exitCode: 2, stderr: expect.stringContaining("resolves outside") });
     expect(await readdir(outside)).toEqual([]);
+  });
+});
+
+describe("gvibe update", () => {
+  const update = async (project: string, ...flags: string[]) => {
+    const result = await dispatch(["update", "--project", project, "--json", ...flags]);
+    return (JSON.parse(result.stdout!) as { projects: Array<{ addon: Record<string, unknown>; instructions: { action: string } }> }).projects[0];
+  };
+
+  it("predicts in a dry run exactly what the real run then does to the agent guidance", async () => {
+    const project = await godotProject();
+    await runInit(options(project));
+    expect((await update(project, "--dry-run")).instructions.action).toBe("current");
+
+    const guide = path.join(project, "AGENTS.md");
+    const outdated = `# Team rules\n\n${(await readFile(guide, "utf8")).replace("- Start with", "- Begin with")}`;
+    await writeFile(guide, outdated, "utf8");
+    await chmod(guide, 0o664);
+    await rm(path.join(project, "CLAUDE.md"));
+    await symlink("AGENTS.md", path.join(project, "CLAUDE.md"));
+
+    expect((await update(project, "--dry-run")).instructions.action).toBe("updated");
+    expect(await readFile(guide, "utf8")).toBe(outdated);
+
+    expect((await update(project)).instructions.action).toBe("updated");
+    expect(await readFile(guide, "utf8")).toBe(outdated.replace("- Begin with", "- Start with"));
+    expect((await stat(guide)).mode & 0o777).toBe(0o664);
+    expect((await lstat(path.join(project, "CLAUDE.md"))).isSymbolicLink()).toBe(true);
+    expect((await update(project)).instructions.action).toBe("current");
+  });
+
+  it("repairs an addon whose last update was interrupted", async () => {
+    const project = await godotProject();
+    const source = await addonSource();
+    await runInstallAddon(options(project), parsed("install-addon", { source }));
+    const installed = path.join(project, "addons", "godot_vibe_os");
+
+    await writeFile(path.join(source, "plugin.cfg"), '[plugin]\nversion="0.1.1"\n', "utf8");
+    await rm(path.join(installed, "runtime_probe.gd"));
+    await mkdir(path.join(installed, "runtime_probe.gd")); // The copy fails here, after plugin.cfg and plugin.gd.
+    await expect(runInstallAddon(options(project), parsed("install-addon", { source }))).rejects.toThrow();
+    expect(await readFile(path.join(installed, "plugin.cfg"), "utf8")).toContain('version="0.1.0"');
+    expect(await update(project)).toMatchObject({ addon: { action: "failed", from: "0.1.0" }, instructions: { action: "created" } });
+
+    await rm(path.join(installed, "runtime_probe.gd"), { recursive: true });
+    expect((await update(project)).addon).toMatchObject({ action: "updated", from: "0.1.0", to: PRODUCT_VERSION });
+    expect(await readFile(path.join(installed, "runtime_probe.gd"), "utf8")).toBe(await readFile(path.resolve("godot/addons/godot_vibe_os/runtime_probe.gd"), "utf8"));
   });
 });
 

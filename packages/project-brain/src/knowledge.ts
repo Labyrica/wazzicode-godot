@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { resolveProjectPath } from "@gvibe/safety";
+import { acquireFilesystemLock, type ProjectWriteLockOptions, resolveProjectPath } from "@gvibe/safety";
 
 export const KNOWLEDGE_SCHEMA_VERSION = 2 as const;
 export const DEFAULT_KNOWLEDGE_SCAN_CAP = 25_000;
@@ -135,42 +135,52 @@ export interface BrainQueryOptions {
 
 export interface BrainQueryNeighbor {
   relation: KnowledgeRelation;
+  direction: "incoming" | "outgoing";
   entity: KnowledgeEntity;
 }
 
 export interface BrainQueryMatch {
   entity: KnowledgeEntity;
   score: number;
+  /** The most relevant of its relations, those of a class and of its script taken together. */
   neighbors: BrainQueryNeighbor[];
+  neighborCount: number;
 }
 
 export interface BrainQueryResult {
   query: string;
   generatedAt: number;
+  /** "relations": the graph answered, and nothing else matches. "text": the closest names and declarations. */
+  matchedBy: "relations" | "text";
+  /** How many entities match without the limit. */
+  total: number;
   matches: BrainQueryMatch[];
 }
 
-export interface KnowledgeLockOptions {
-  timeoutMs?: number;
-  staleMs?: number;
-  pollMs?: number;
-}
-
-interface KnowledgeLockOwner {
-  pid: number;
-  createdAt: number;
-  token: string;
-}
+export type KnowledgeLockOptions = Pick<ProjectWriteLockOptions, "timeoutMs" | "staleMs" | "pollMs">;
 
 interface RankedEntity {
   entity: KnowledgeEntity;
   score: number;
+  /** The relation that makes the entity an answer. */
+  via?: KnowledgeRelation;
+}
+
+interface QueryScoringContext {
+  tokens: string[];
+  /** `tokens` without the words for a kind of entity, unless there are no others. */
+  subjectTokens: string[];
+  rawQuery: string;
+  naturalQuestion: boolean;
+  addonIntent: boolean;
+  editorIntent: boolean;
+  runtimeIntent: boolean;
+  testIntent: boolean;
+  consumerIntent: boolean;
+  kindIntents: Set<KnowledgeEntityKind>;
 }
 
 const operationQueues = new Map<string, Promise<void>>();
-export const KNOWLEDGE_LOCK_TIMEOUT_MS = 11 * 60_000;
-export const KNOWLEDGE_LOCK_STALE_MS = 30_000;
-const KNOWLEDGE_LOCK_POLL_MS = 40;
 
 export function knowledgeDirectory(projectPath: string): string {
   return path.join(projectPath, ".godot-vibe", "brain");
@@ -192,42 +202,90 @@ export async function readKnowledgeBase(projectPath: string): Promise<KnowledgeB
 
 export async function queryBrain(projectPath: string, opts: BrainQueryOptions): Promise<BrainQueryResult> {
   const brain = await readKnowledgeBase(projectPath);
-  if (!brain) return { query: opts.query, generatedAt: 0, matches: [] };
+  return brain
+    ? queryKnowledgeBase(brain, opts)
+    : { query: opts.query, generatedAt: 0, matchedBy: "text", total: 0, matches: [] };
+}
+
+/** `queryBrain` for a caller that has already loaded the map. */
+export function queryKnowledgeBase(brain: KnowledgeBase, opts: BrainQueryOptions): BrainQueryResult {
   const allowedKinds = opts.kinds ? new Set(opts.kinds) : null;
   const byId = new Map(brain.entities.map((entity) => [entity.id, entity]));
-  const relationMatch = matchStructuredQuery(brain, opts.query, allowedKinds, byId);
-  const tokens = tokenize(opts.query);
-  const naturalQuestion = /\b(?:how|what|where|which|who|why|find|handle|locate)\b/i.test(opts.query);
-  const lexical = brain.entities
-    .filter((entity) => !allowedKinds || allowedKinds.has(entity.kind))
-    .map((entity) => ({ entity, score: lexicalScore(entity, tokens, opts.query, naturalQuestion) }))
-    .filter((entry) => entry.score > 0)
-    .sort(compareRanked);
-  const ranked = suppressDuplicateScripts(relationMatch ?? lexical, naturalQuestion).slice(
-    0,
-    clampLimit(opts.limit, brainQueryDefaultLimit(opts.query)),
-  );
-  const relations = relationIndex(brain.relations);
+  // Scenes refer to a script by its file, other scripts by the class it declares: to a reader they are one thing.
+  const counterparts = new Map<string, string[]>();
+  for (const { kind, from, to } of brain.relations) {
+    if (kind !== "declares") continue;
+    addToList(counterparts, from, to);
+    addToList(counterparts, to, from);
+  }
+  const scoring = queryScoringContext(opts.query, allowedKinds);
+  const related = relationQueryMatches(brain, opts.query, allowedKinds, byId, counterparts);
+  const ranked = related ?? withoutWeakMatches(suppressDuplicateScripts(rankEntities(brain, allowedKinds, scoring)));
+  const shown = ranked.slice(0, clampLimit(opts.limit, related ? 20 : 6));
+
+  const ownerIds = new Map(shown.map(({ entity }) => [entity.id, [entity.id]]));
+  for (const { entity } of shown) {
+    for (const id of counterparts.get(entity.id) ?? []) addToList(ownerIds, id, entity.id);
+  }
+  const neighborsByEntity = new Map<string, BrainQueryNeighbor[]>();
+  for (const relation of brain.relations) {
+    if (relation.kind === "declares") continue;
+    for (const id of ownerIds.get(relation.from) ?? []) {
+      addToList(neighborsByEntity, id, { relation, direction: "outgoing", entity: byId.get(relation.to)! });
+    }
+    // The folder an entity is in shows in its path.
+    if (relation.kind === "contains") continue;
+    for (const id of ownerIds.get(relation.to) ?? []) {
+      addToList(neighborsByEntity, id, { relation, direction: "incoming", entity: byId.get(relation.from)! });
+    }
+  }
   return {
     query: opts.query,
     generatedAt: brain.manifest.generatedAt,
-    matches: ranked.map(({ entity, score }) => ({
-      entity,
-      score,
-      neighbors: (relations.get(entity.id) ?? [])
-        .flatMap((relation) => {
-          const other = byId.get(relation.from === entity.id ? relation.to : relation.from);
-          return other ? [{ relation, entity: other }] : [];
-        })
-        .sort((a, b) => neighborScore(b.entity, tokens) - neighborScore(a.entity, tokens)
-          || a.relation.id.localeCompare(b.relation.id))
-        .slice(0, 20),
-    })),
+    matchedBy: related ? "relations" : "text",
+    total: ranked.length,
+    matches: shown.map(({ entity, score, via }) => {
+      const neighbors = neighborsByEntity.get(entity.id) ?? [];
+      return {
+        entity,
+        score,
+        neighbors: neighbors
+          .map((neighbor) => ({
+            neighbor,
+            relevance: neighbor.relation === via ? Infinity : neighborRelevance(neighbor.entity, neighbor.relation, scoring),
+          }))
+          .sort((left, right) => right.relevance - left.relevance
+            || left.neighbor.relation.id.localeCompare(right.neighbor.relation.id))
+          .slice(0, 20)
+          .map(({ neighbor }) => neighbor),
+        neighborCount: neighbors.length,
+      };
+    }),
   };
 }
 
-export function brainQueryDefaultLimit(query: string): number {
-  return parseStructuredQuery(query) ? 20 : 6;
+function rankEntities(
+  brain: KnowledgeBase,
+  allowedKinds: Set<KnowledgeEntityKind> | null,
+  scoring: QueryScoringContext,
+): RankedEntity[] {
+  const ownership = graphOwnershipScores(brain, scoring);
+  return brain.entities
+    .filter((entity) => !allowedKinds || allowedKinds.has(entity.kind))
+    .map((entity) => ({ entity, score: lexicalScore(entity, scoring) + (ownership.get(entity.id) ?? 0) }))
+    .filter((entry) => entry.score > 0)
+    .sort(compareRanked);
+}
+
+/** Next to a good answer, entities that share a word with the question by chance only cost the reader time. */
+function withoutWeakMatches(ranked: RankedEntity[]): RankedEntity[] {
+  return ranked.filter(({ score }) => score * 4 >= ranked[0].score);
+}
+
+/** A class carries everything the map knows about its script. */
+function suppressDuplicateScripts(ranked: RankedEntity[]): RankedEntity[] {
+  const classPaths = new Set(ranked.filter(({ entity }) => entity.kind === "class").map(({ entity }) => entity.path));
+  return ranked.filter(({ entity }) => entity.kind !== "script" || !classPaths.has(entity.path));
 }
 
 export async function markBrainDirty(projectPath: string, change: string): Promise<KnowledgeManifest | null> {
@@ -251,6 +309,18 @@ export async function markBrainDirty(projectPath: string, change: string): Promi
   });
 }
 
+/** For a holder of the knowledge lock that has just checked the map against the project's files. */
+export async function markBrainClean(projectPath: string, brain: KnowledgeBase): Promise<KnowledgeBase> {
+  const clean = withoutDirt(brain);
+  const manifestPath = (await resolveProjectPath(projectPath, ".godot-vibe/brain/manifest.json")).absolute;
+  await atomicWriteFile(manifestPath, `${JSON.stringify(clean.manifest, null, 2)}\n`);
+  return clean;
+}
+
+export function withoutDirt(brain: KnowledgeBase): KnowledgeBase {
+  return { ...brain, manifest: { ...brain.manifest, dirty: { value: false, reasons: [] } } };
+}
+
 export async function withKnowledgeProjectLock<T>(
   projectPath: string,
   operation: () => Promise<T>,
@@ -265,12 +335,15 @@ export async function withKnowledgeProjectLock<T>(
   await prior.catch(() => undefined);
   let releaseFilesystem: (() => Promise<void>) | undefined;
   try {
-    releaseFilesystem = await acquireFilesystemLock(key, opts);
+    releaseFilesystem = await acquireFilesystemLock(key, "brain.lock", { ...opts, operation: "project map" });
     return await operation();
   } finally {
-    await releaseFilesystem?.();
-    releaseQueue();
-    if (operationQueues.get(key) === queued) operationQueues.delete(key);
+    try {
+      await releaseFilesystem?.();
+    } finally {
+      releaseQueue();
+      if (operationQueues.get(key) === queued) operationQueues.delete(key);
+    }
   }
 }
 
@@ -278,6 +351,7 @@ export async function writeKnowledgeBase(
   projectPath: string,
   brain: KnowledgeBase,
   indexMarkdown: string,
+  serialized: SerializedKnowledge = serializeKnowledge(brain.entities, brain.relations),
 ): Promise<string[]> {
   const [directory, manifestPath, entitiesPath, relationsPath, indexPath] = await Promise.all([
     resolveProjectPath(projectPath, ".godot-vibe/brain").then(({ absolute }) => absolute),
@@ -288,19 +362,31 @@ export async function writeKnowledgeBase(
   ]);
   await fs.mkdir(directory, { recursive: true });
   await Promise.all([
-    atomicWriteFile(entitiesPath, toJsonLines(brain.entities)),
-    atomicWriteFile(relationsPath, toJsonLines(brain.relations)),
+    atomicWriteFile(entitiesPath, serialized.entities),
+    atomicWriteFile(relationsPath, serialized.relations),
     atomicWriteFile(indexPath, indexMarkdown),
   ]);
   await atomicWriteFile(manifestPath, `${JSON.stringify(brain.manifest, null, 2)}\n`);
   return [manifestPath, entitiesPath, relationsPath, indexPath];
 }
 
-export function knowledgeContentFingerprint(
+/** The graph files exactly as written, with their fingerprint. */
+export interface SerializedKnowledge {
+  entities: string;
+  relations: string;
+  fingerprint: string;
+}
+
+export function serializeKnowledge(
   entities: KnowledgeEntity[],
   relations: KnowledgeRelation[],
-): string {
-  return sha256(`${toJsonLines(entities)}\0${toJsonLines(relations)}`);
+): SerializedKnowledge {
+  const raw = { entities: toJsonLines(entities), relations: toJsonLines(relations) };
+  return { ...raw, fingerprint: contentFingerprint(raw.entities, raw.relations) };
+}
+
+function contentFingerprint(entitiesRaw: string, relationsRaw: string): string {
+  return createHash("sha256").update(entitiesRaw).update("\0").update(relationsRaw).digest("hex");
 }
 
 export function sha256(value: string): string {
@@ -331,11 +417,11 @@ async function readKnowledgeBaseOnce(directory: string): Promise<KnowledgeBase |
     if (before !== after) return null;
     const manifest = JSON.parse(after) as KnowledgeManifest;
     if (manifest.schemaVersion !== KNOWLEDGE_SCHEMA_VERSION) return null;
+    if (manifest.fingerprint.content !== contentFingerprint(entitiesRaw, relationsRaw)) return null;
     const entities = parseJsonLines<KnowledgeEntity>(entitiesRaw);
     const relations = parseJsonLines<KnowledgeRelation>(relationsRaw);
     if (manifest.coverage.counts.entities !== entities.length) return null;
     if (manifest.coverage.counts.relations !== relations.length) return null;
-    if (manifest.fingerprint.content !== knowledgeContentFingerprint(entities, relations)) return null;
     const entityIds = new Set(entities.map((entity) => entity.id));
     const relationIds = new Set(relations.map((relation) => relation.id));
     if (entityIds.size !== entities.length || relationIds.size !== relations.length) return null;
@@ -346,238 +432,299 @@ async function readKnowledgeBaseOnce(directory: string): Promise<KnowledgeBase |
   }
 }
 
-async function acquireFilesystemLock(
-  projectPath: string,
-  opts: KnowledgeLockOptions,
-): Promise<() => Promise<void>> {
-  const timeoutMs = boundedDuration(opts.timeoutMs, KNOWLEDGE_LOCK_TIMEOUT_MS, 1, 15 * 60_000, "timeoutMs");
-  const staleMs = boundedDuration(opts.staleMs, KNOWLEDGE_LOCK_STALE_MS, 100, 15 * 60_000, "staleMs");
-  const pollMs = boundedDuration(opts.pollMs, KNOWLEDGE_LOCK_POLL_MS, 5, 1_000, "pollMs");
-  const [lockPath, ownerPath] = await Promise.all([
-    resolveProjectPath(projectPath, ".godot-vibe/brain.lock").then(({ absolute }) => absolute),
-    resolveProjectPath(projectPath, ".godot-vibe/brain.lock/owner.json").then(({ absolute }) => absolute),
-  ]);
-  const parent = path.dirname(lockPath);
-  const deadline = Date.now() + timeoutMs;
-  await fs.mkdir(parent, { recursive: true });
-  for (;;) {
-    const owner: KnowledgeLockOwner = { pid: process.pid, createdAt: Date.now(), token: randomUUID() };
-    try {
-      await fs.mkdir(lockPath);
-      try {
-        await fs.writeFile(ownerPath, `${JSON.stringify(owner)}\n`, { encoding: "utf8", flag: "wx" });
-      } catch (error) {
-        await fs.rm(lockPath, { recursive: true, force: true });
-        throw error;
-      }
-      const heartbeatMs = Math.max(50, Math.min(2_000, Math.floor(staleMs / 3)));
-      const heartbeat = setInterval(() => {
-        const now = new Date();
-        void fs.utimes(lockPath, now, now).catch(() => undefined);
-      }, heartbeatMs);
-      heartbeat.unref();
-      return async () => {
-        clearInterval(heartbeat);
-        const currentOwner = await readOwner(ownerPath);
-        if (currentOwner?.token === owner.token) await fs.rm(lockPath, { recursive: true, force: true });
-      };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      if (await recoverStaleLock(lockPath, ownerPath, staleMs)) continue;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new Error(`Timed out waiting for project brain lock at ${lockPath}`);
-      await delay(Math.min(pollMs, remaining));
+const GRAMMAR_STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for", "from", "how", "i",
+  "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "what", "where", "which", "who",
+  "why", "with",
+]);
+
+const QUERY_INTENT_STOPWORDS = new Set([
+  "find", "handle", "handling", "locate", "responsibility", "responsible", "show", "tell", "use", "used",
+]);
+
+const BEHAVIOR_TOKENS = new Set([
+  "build", "change", "construct", "consume", "coordinate", "drop", "handle", "load", "open",
+  "persist", "read", "respond", "retry", "save", "schedule", "select", "spawn", "unlock", "update", "write",
+]);
+
+const OWNER_NAME_TOKENS = new Set([
+  "controller", "director", "flow", "hub", "manager", "service", "system", "ui",
+]);
+
+function tokenizeQuery(value: string): string[] {
+  const tokens = tokenizeText(value).filter((token) => !GRAMMAR_STOPWORDS.has(token));
+  const semantic = tokens.filter((token) => !QUERY_INTENT_STOPWORDS.has(token));
+  return semantic.length ? semantic : tokens;
+}
+
+function tokenizeText(value: string): string[] {
+  const words = value
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((token) => normalizeQueryToken(token.toLowerCase()));
+  return Array.from(new Set(words));
+}
+
+function normalizeQueryToken(token: string): string {
+  if (token.length > 5 && token.endsWith("ing")) {
+    let base = token.slice(0, -3);
+    if (base.length > 2 && base.at(-1) === base.at(-2)) base = base.slice(0, -1);
+    if (base.endsWith("v")) base += "e";
+    return base;
+  }
+  if (token.length > 4 && token.endsWith("ies")) return `${token.slice(0, -3)}y`;
+  if (token.length > 6 && token.endsWith("tion")) return token.slice(0, -3);
+  if (token.length > 4 && token.endsWith("ed")) {
+    let base = token.slice(0, -2);
+    if (base.length > 2 && base.at(-1) === base.at(-2)) base = base.slice(0, -1);
+    if (/(?:at|iz|ul)$/.test(base) || /[gsv]$/.test(base)) base += "e";
+    return base;
+  }
+  if (token.length > 5 && token.endsWith("sses")) return token.slice(0, -2);
+  if (
+    token.length > 4 && token.endsWith("s") &&
+    !token.endsWith("ss") && !token.endsWith("us") && !token.endsWith("is")
+  ) return token.slice(0, -1);
+  return token;
+}
+
+function queryScoringContext(
+  rawQuery: string,
+  allowedKinds: Set<KnowledgeEntityKind> | null,
+): QueryScoringContext {
+  const tokens = tokenizeQuery(rawQuery);
+  const kindIntents = new Set<KnowledgeEntityKind>();
+  const subjectTokens: string[] = [];
+  for (const token of tokens) {
+    if (token === "type") kindIntents.add("class");
+    else if (token === "plugin") kindIntents.add("addon");
+    else if (isKnowledgeEntityKind(token)) kindIntents.add(token);
+    else subjectTokens.push(token);
+  }
+  return {
+    tokens,
+    subjectTokens: subjectTokens.length ? subjectTokens : tokens,
+    rawQuery,
+    naturalQuestion: /\b(?:how|what|where|which|who|why)\b/i.test(rawQuery)
+      || [...QUERY_INTENT_STOPWORDS].some((word) => new RegExp(`\\b${word}\\w*\\b`, "i").test(rawQuery)),
+    addonIntent: kindIntents.has("addon") || (allowedKinds?.has("addon") ?? false),
+    editorIntent: /\b(?:editor|inspector|authoring)\b/i.test(rawQuery),
+    runtimeIntent: /\b(?:runtime|gameplay|in-game|production)\b/i.test(rawQuery),
+    testIntent: /\b(?:test|tests|testing|fixture|fixtures)\b/i.test(rawQuery),
+    consumerIntent: /\b(?:consume|consumer|handle|process|read|use|uses|using|reference|references)\w*\b/i.test(rawQuery),
+    kindIntents,
+  };
+}
+
+function lexicalScore(entity: KnowledgeEntity, context: QueryScoringContext): number {
+  if (context.tokens.length === 0) return 0;
+  const nameTokens = new Set(tokenizeText(entity.name));
+  const pathTokens = new Set(tokenizeText(entity.path ?? ""));
+  const factTokens = new Set<string>();
+  let bestFactOverlap = 0;
+  for (const fact of entity.facts) {
+    const tokens = tokenizeText(`${fact.key} ${factValueText(fact.value)}`);
+    let overlap = 0;
+    for (const token of tokens) {
+      if (!context.tokens.includes(token)) continue;
+      factTokens.add(token);
+      overlap += BEHAVIOR_TOKENS.has(token) ? 2 : 1;
+    }
+    bestFactOverlap = Math.max(bestFactOverlap, overlap);
+  }
+  // Every scene is a "scene", so that word alone makes none of them an answer.
+  if (!context.subjectTokens.some((token) => nameTokens.has(token) || pathTokens.has(token) || factTokens.has(token))) return 0;
+  const exact = context.rawQuery.trim().toLowerCase();
+  let score = exact && entity.name.toLowerCase() === exact ? 120 : 0;
+  for (const token of context.tokens) {
+    if (nameTokens.has(token)) score += BEHAVIOR_TOKENS.has(token) ? 40 : 24;
+    if (pathTokens.has(token)) score += 8;
+    if (factTokens.has(token)) score += 3;
+  }
+  const matchedNameTokens = [...nameTokens].filter((token) => context.tokens.includes(token));
+  if (nameTokens.size > 0 && matchedNameTokens.length === nameTokens.size) score += 18;
+  score += bestFactOverlap * 5;
+  if (context.kindIntents.has(entity.kind)) score += 16;
+  if (context.addonIntent) {
+    if (entity.scope === "addon") score += 24;
+  } else if (entity.scope === "first-party") {
+    score += 18;
+  } else if (entity.scope === "external") {
+    score -= 6;
+  }
+  if (context.naturalQuestion && context.kindIntents.size === 0) {
+    if (entity.kind === "class") score += 24;
+    else if (entity.kind === "script") score += 10;
+    else if (entity.kind === "scene" || entity.kind === "resource") score -= 16;
+    if (
+      (entity.kind === "class" || entity.kind === "script")
+      && [...nameTokens].some((token) => OWNER_NAME_TOKENS.has(token))
+    ) {
+      score += 10;
+      const subjectTokens = [...nameTokens].filter((token) => !OWNER_NAME_TOKENS.has(token));
+      if (subjectTokens.length > 0 && subjectTokens.every((token) => context.tokens.includes(token))) score += 25;
     }
   }
+  const testLike = nameTokens.has("test") || pathTokens.has("test");
+  const editorLike = nameTokens.has("editor") || pathTokens.has("editor");
+  if (testLike && !context.testIntent) score -= context.runtimeIntent ? 200 : 70;
+  if (editorLike && !context.editorIntent) score -= context.runtimeIntent ? 200 : 60;
+  return score;
 }
 
-async function recoverStaleLock(lockPath: string, ownerPath: string, staleMs: number): Promise<boolean> {
-  let stat: import("node:fs").Stats;
-  try {
-    stat = await fs.stat(lockPath);
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT";
+/** For a question about who uses something: favours the scripts that reference what the query names. */
+function graphOwnershipScores(brain: KnowledgeBase, context: QueryScoringContext): Map<string, number> {
+  const scores = new Map<string, number>();
+  if (!context.consumerIntent) return scores;
+  const named = new Set<string>();
+  const code = new Set<string>();
+  for (const entity of brain.entities) {
+    const isCode = entity.kind === "class" || entity.kind === "script";
+    if (isCode) code.add(entity.id);
+    if (!explicitlyNamedByQuery(entity, context)) continue;
+    named.add(entity.id);
+    if (isCode) scores.set(entity.id, -60);
   }
-  const owner = await readOwner(ownerPath);
-  if (owner && processIsAlive(owner.pid)) return false;
-  if (!owner && Date.now() - stat.mtimeMs <= staleMs) return false;
-  const stalePath = `${lockPath}.stale.${randomUUID()}`;
-  try {
-    await fs.rename(lockPath, stalePath);
-  } catch (error) {
-    return ["ENOENT", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "");
+  for (const relation of brain.relations) {
+    if (relation.kind !== "references" || !named.has(relation.to) || !code.has(relation.from)) continue;
+    scores.set(relation.from, Math.min(140, (scores.get(relation.from) ?? 0) + 60));
   }
-  await fs.rm(stalePath, { recursive: true, force: true });
-  return true;
+  return scores;
 }
 
-async function readOwner(ownerPath: string): Promise<KnowledgeLockOwner | null> {
-  try {
-    const value = JSON.parse(await fs.readFile(ownerPath, "utf8")) as Partial<KnowledgeLockOwner>;
-    return typeof value.pid === "number" && typeof value.createdAt === "number" && typeof value.token === "string"
-      ? { pid: value.pid, createdAt: value.createdAt, token: value.token }
-      : null;
-  } catch {
-    return null;
-  }
+function explicitlyNamedByQuery(entity: KnowledgeEntity, context: QueryScoringContext): boolean {
+  const tokens = tokenizeText(entity.name)
+    .filter((token) => token.length > 1 && !OWNER_NAME_TOKENS.has(token));
+  return tokens.length >= 2 && tokens.every((token) => context.tokens.includes(token));
 }
 
-function processIsAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid < 1) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
+function neighborRelevance(
+  entity: KnowledgeEntity,
+  relation: KnowledgeRelation,
+  context: QueryScoringContext,
+): number {
+  let score = Math.max(0, lexicalScore(entity, context));
+  const relationTokens = new Set(tokenizeText([
+    relation.kind,
+    relation.provenance.path,
+    relation.provenance.evidence ?? "",
+  ].join(" ")));
+  for (const token of context.tokens) if (relationTokens.has(token)) score += 4;
+  return score;
 }
 
-type StructuredQuery =
-  | { kind: "extends"; target: string }
-  | { kind: "module"; target: string }
-  | { kind: "dependencies"; target: string; incoming: boolean };
-
-function parseStructuredQuery(query: string): StructuredQuery | null {
-  const extendsMatch = /\b(?:classes?|scripts?|types?)\s+(?:that\s+)?(?:extend|extends|extending|inherit|inherits)\s+(?:from\s+)?([A-Za-z_]\w*)/i.exec(query);
-  if (extendsMatch) return { kind: "extends", target: extendsMatch[1] };
-  const moduleMatch = /\bscripts?\s+(?:contained\s+)?in\s+(?:the\s+)?(.+?)\s+module\b/i.exec(query);
-  if (moduleMatch) return { kind: "module", target: moduleMatch[1].trim() };
-  const dependencyMatch = /^\s*([A-Za-z_]\w*)\s+(dependencies|dependents|references)\s*[?!.]*\s*$/i.exec(query);
-  if (dependencyMatch) {
-    return {
-      kind: "dependencies",
-      target: dependencyMatch[1],
-      incoming: dependencyMatch[2].toLowerCase() === "dependents",
-    };
-  }
-  return null;
-}
-
-function matchStructuredQuery(
+/** Answers from the graph alone, or null if the query does not ask for a relation of something in the map. */
+function relationQueryMatches(
   brain: KnowledgeBase,
-  query: string,
+  rawQuery: string,
   allowedKinds: Set<KnowledgeEntityKind> | null,
   byId: Map<string, KnowledgeEntity>,
+  counterparts: Map<string, string[]>,
 ): RankedEntity[] | null {
-  const parsed = parseStructuredQuery(query);
-  if (!parsed) return null;
-  if (parsed.kind === "extends") {
-    const targets = new Set(brain.entities.filter((entity) => entity.kind === "class" && entityMatches(entity, parsed.target)).map((entity) => entity.id));
-    return uniqueRanked(brain.relations.flatMap((relation) => {
-      const entity = relation.kind === "extends" && targets.has(relation.to) ? byId.get(relation.from) : undefined;
-      return entity && (!allowedKinds || allowedKinds.has(entity.kind)) ? [{ entity, score: 250 }] : [];
-    }));
-  }
-  if (parsed.kind === "module") {
-    const modules = brain.entities.filter((entity) => (entity.kind === "module" || entity.kind === "addon") && entityMatches(entity, parsed.target));
-    const contains = new Map<string, KnowledgeRelation[]>();
+  const matches: RankedEntity[] = [];
+  const match = (id: string, via?: KnowledgeRelation, score = 200): void => {
+    const entity = byId.get(id)!;
+    if (!allowedKinds || allowedKinds.has(entity.kind)) matches.push({ entity, score, via });
+  };
+
+  const baseClass = extendsTargetFromQuery(rawQuery);
+  if (baseClass) {
+    const reached = namedEntities(brain, baseClass, ["class", "script"]);
+    if (reached.size === 0) return null;
+    const derived = new Map<string, KnowledgeRelation[]>();
     for (const relation of brain.relations) {
-      if (relation.kind === "contains") addToList(contains, relation.from, relation);
+      if (relation.kind === "extends") addToList(derived, relation.to, relation);
     }
-    const queue = modules.map((entity) => entity.id);
-    const visited = new Set(queue);
-    const matches: RankedEntity[] = [];
-    while (queue.length) {
-      const owner = queue.shift()!;
-      for (const relation of contains.get(owner) ?? []) {
-        const entity = byId.get(relation.to);
-        if (!entity) continue;
-        if (entity.kind === "module" && !visited.has(entity.id)) {
-          visited.add(entity.id);
-          queue.push(entity.id);
-        } else if (entity.kind === "script" && (!allowedKinds || allowedKinds.has("script"))) {
-          matches.push({ entity, score: 250 });
-        }
+    // Direct subclasses first, then theirs.
+    for (let level = [...reached], score = 200; level.length; score--) {
+      const relations = level.flatMap((base) => derived.get(base) ?? []).filter(({ from }) => !reached.has(from));
+      for (const relation of relations) {
+        reached.add(relation.from);
+        match(relation.from, relation, score);
+      }
+      level = relations.map(({ from }) => from);
+    }
+    return uniqueRanked(matches);
+  }
+
+  const moduleName = moduleContentsTargetFromQuery(rawQuery);
+  if (moduleName) {
+    const visited = namedEntities(brain, moduleName, ["module", "addon"]);
+    if (visited.size === 0) return null;
+    const contents = new Map<string, string[]>();
+    for (const relation of brain.relations) {
+      if (relation.kind === "contains") addToList(contents, relation.from, relation.to);
+    }
+    for (const owner of visited) {
+      for (const id of contents.get(owner) ?? []) {
+        const { kind } = byId.get(id)!;
+        if (kind === "module") visited.add(id);
+        else if (kind === "script") match(id);
       }
     }
     return uniqueRanked(matches);
   }
-  const subjects = new Set(brain.entities.filter((entity) => entityMatches(entity, parsed.target)).map((entity) => entity.id));
-  return uniqueRanked(brain.relations.flatMap((relation) => {
-    if (!["extends", "references", "instantiates"].includes(relation.kind)) return [];
-    const related = parsed.incoming
-      ? subjects.has(relation.to) ? byId.get(relation.from) : undefined
-      : subjects.has(relation.from) ? byId.get(relation.to) : undefined;
-    return related && (!allowedKinds || allowedKinds.has(related.kind)) ? [{ entity: related, score: 250 }] : [];
-  }));
-}
 
-function lexicalScore(
-  entity: KnowledgeEntity,
-  queryTokens: string[],
-  rawQuery: string,
-  naturalQuestion: boolean,
-): number {
-  if (!queryTokens.length) return 0;
-  const nameTokens = new Set(tokenize(entity.name));
-  const pathTokens = new Set(tokenize(entity.path ?? ""));
-  const factsText = entity.facts.map((fact) => `${fact.key} ${factValueText(fact.value)}`).join(" ");
-  const factTokens = new Set(tokenize(factsText));
-  let score = entity.name.toLowerCase() === rawQuery.trim().toLowerCase() ? 120 : 0;
-  for (const token of queryTokens) {
-    if (nameTokens.has(token)) score += 30;
-    if (pathTokens.has(token)) score += 9;
-    if (factTokens.has(token)) score += 7;
+  const dependency = dependencyTargetFromQuery(rawQuery);
+  if (!dependency) return null;
+  const named = namedEntities(brain, dependency.target, ["class", "script", "scene", "resource", "shader"]);
+  if (named.size === 0) return null;
+  const subjects = new Set([...named].flatMap((id) => [id, ...counterparts.get(id) ?? []]));
+  for (const relation of brain.relations) {
+    if (relation.kind === "contains" || relation.kind === "declares") continue;
+    const [subject, other] = dependency.incoming ? [relation.to, relation.from] : [relation.from, relation.to];
+    if (!subjects.has(subject) || subjects.has(other)) continue;
+    const declared = byId.get(other)!.kind === "script" ? counterparts.get(other) : undefined;
+    match(declared?.length === 1 && (!allowedKinds || allowedKinds.has("class")) ? declared[0] : other, relation);
   }
-  if (score === 0) return 0;
-  if (entity.scope === "first-party") score += 18;
-  else if (entity.scope === "addon" && !/\baddon|plugin\b/i.test(rawQuery)) score -= 8;
-  if (naturalQuestion) {
-    if (entity.kind === "class") score += 24;
-    if (entity.kind === "script") score += 8;
-    if (entity.kind === "scene" || entity.kind === "resource") score -= 8;
+  return uniqueRanked(matches);
+}
+
+function namedEntities(brain: KnowledgeBase, target: string, kinds: KnowledgeEntityKind[]): Set<string> {
+  const name = target.toLowerCase().replace(/^res:\/\//, "").replace(/\/$/, "");
+  return new Set(brain.entities.filter((entity) => {
+    if (!kinds.includes(entity.kind)) return false;
+    const file = entity.path?.toLowerCase() ?? "";
+    return entity.name.toLowerCase() === name
+      || file === `res://${name}`
+      || file.endsWith(`/${name}`)
+      || entity.facts.some((fact) => fact.key === "autoload" && String(fact.value).toLowerCase() === name);
+  }).map((entity) => entity.id));
+}
+
+const NAME = String.raw`((?:res:\/\/)?[A-Za-z_][\w./-]*?)`;
+const EXTENDS_QUERIES = [
+  new RegExp(String.raw`\b(?:class(?:es)?|scripts?|types?|nodes?|what|who)\s+(?:(?:that|which)\s+)?(?:deriv(?:e|es|ed|ing)|inherit(?:s|ed|ing)?|extend(?:s|ed|ing)?)\s+(?:from\s+)?${NAME}(?![\w./-]*\w)`, "i"),
+  new RegExp(String.raw`\b(?:subclasses|implementations|derivatives)\s+of\s+${NAME}(?![\w./-]*\w)`, "i"),
+];
+const DEPENDENCY_QUERY = new RegExp(String.raw`^\s*${NAME}\s+(dependencies|dependents|references)\s*[?!.]*\s*$`, "i");
+const USER_QUERY = new RegExp(String.raw`^\s*(?:who|what|which\s+\w+|where\s+is)\s+(?:uses?|references?|instantiates?|instances?|depends?\s+on|(?:pre)?loads?)\s+(?:the\s+)?${NAME}(?:\s+(?:class|script|scene|resource|shader|autoload))?\s*[?!.]*\s*$`, "i");
+
+function extendsTargetFromQuery(query: string): string | null {
+  for (const pattern of EXTENDS_QUERIES) {
+    const match = pattern.exec(query);
+    if (match) return match[1];
   }
-  const editorLike = /(?:^|\/)addons\//.test(entity.path ?? "") || /editor/i.test(entity.name);
-  if (editorLike && !/\beditor|plugin|addon\b/i.test(rawQuery)) score -= 30;
-  return score;
+  return null;
 }
 
-function suppressDuplicateScripts(ranked: RankedEntity[], naturalQuestion: boolean): RankedEntity[] {
-  if (!naturalQuestion) return ranked;
-  const classPaths = new Set(ranked.filter(({ entity }) => entity.kind === "class").map(({ entity }) => entity.path));
-  return ranked.filter(({ entity }) => entity.kind !== "script" || !classPaths.has(entity.path));
+function moduleContentsTargetFromQuery(query: string): string | null {
+  const match = /\bscripts?\s+(?:contained\s+)?in\s+(?:the\s+)?(.+?)\s+(?:modules?|folders?|director(?:y|ies)|addons?)\b/i.exec(query);
+  return match?.[1].trim() || null;
 }
 
-function tokenize(value: string): string[] {
-  const stopwords = new Set(["a", "an", "and", "are", "by", "for", "from", "how", "in", "is", "of", "on", "or", "the", "to", "what", "where", "which", "who", "why", "with", "handle", "handles", "find"]);
-  return [...new Set(value
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/_/g, " ")
-    .toLowerCase()
-    .split(/[^a-z0-9]+/)
-    .filter((token) => token && !stopwords.has(token))
-    .map(normalizeToken))];
+function dependencyTargetFromQuery(query: string): { target: string; incoming: boolean } | null {
+  const named = DEPENDENCY_QUERY.exec(query);
+  if (named) return { target: named[1], incoming: named[2].toLowerCase() === "dependents" };
+  const user = USER_QUERY.exec(query);
+  return user ? { target: user[1], incoming: true } : null;
 }
 
-function normalizeToken(token: string): string {
-  if (token.length > 5 && token.endsWith("ing")) {
-    const base = token.slice(0, -3);
-    return base.endsWith("v") ? `${base}e` : base;
-  }
-  if (token.length > 4 && token.endsWith("ed")) return token.slice(0, -2);
-  if (token.length > 4 && token.endsWith("s") && !token.endsWith("ss")) return token.slice(0, -1);
-  return token;
-}
-
-function entityMatches(entity: KnowledgeEntity, target: string): boolean {
-  const expected = target.toLowerCase();
-  return entity.name.toLowerCase() === expected || entity.facts.some((fact) =>
-    ["className", "baseClass", "directory"].includes(fact.key)
-      && String(fact.value).toLowerCase().endsWith(expected));
-}
-
-function relationIndex(relations: KnowledgeRelation[]): Map<string, KnowledgeRelation[]> {
-  const output = new Map<string, KnowledgeRelation[]>();
-  for (const relation of relations) {
-    addToList(output, relation.from, relation);
-    addToList(output, relation.to, relation);
-  }
-  return output;
-}
-
-function neighborScore(entity: KnowledgeEntity, tokens: string[]): number {
-  const text = new Set(tokenize(`${entity.name} ${entity.path ?? ""}`));
-  return tokens.reduce((score, token) => score + (text.has(token) ? 1 : 0), 0);
+function isKnowledgeEntityKind(value: string): value is KnowledgeEntityKind {
+  return value === "project" || value === "addon" || value === "scene" || value === "resource"
+    || value === "script" || value === "class" || value === "module" || value === "shader";
 }
 
 function uniqueRanked(values: RankedEntity[]): RankedEntity[] {
@@ -617,22 +764,4 @@ function toJsonLines<T>(values: T[]): string {
 function clampLimit(value: number | undefined, fallback: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.min(50, Math.max(1, Math.floor(value)));
-}
-
-function boundedDuration(
-  value: number | undefined,
-  fallback: number,
-  minimum: number,
-  maximum: number,
-  name: string,
-): number {
-  const resolved = value ?? fallback;
-  if (!Number.isFinite(resolved) || resolved < minimum || resolved > maximum) {
-    throw new RangeError(`${name} must be between ${minimum} and ${maximum} milliseconds`);
-  }
-  return Math.floor(resolved);
-}
-
-function delay(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }

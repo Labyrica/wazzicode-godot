@@ -1,5 +1,8 @@
 import { z } from "zod";
 import type {
+  EditCreateNodeResult,
+  EditInstantiateSceneResult,
+  EditSetPropertyResult,
   FilesystemStatus,
   OpenScenesResult,
   ProjectSummary,
@@ -9,8 +12,9 @@ import type {
   ScreenshotResult,
   SelectionInspectResult,
 } from "@gvibe/core";
+import { DEFAULT_LISTED_NODES, projectClasses, projectClassNames, projectNode, projectSceneTree, projectSelection, projectValue } from "../editorProjection.js";
 import type { ToolDef } from "../registry.js";
-import { BRIDGE_METHODS, bridgeCall, err } from "./_helpers.js";
+import { BRIDGE_METHODS, bridgeCall, err, mapData, ok } from "./_helpers.js";
 
 const EmptyShape = {};
 
@@ -33,27 +37,37 @@ export const godotGetOpenScenes: ToolDef<typeof EmptyShape, OpenScenesResult> = 
 const TreeShape = {
   nodePath: z.string().optional().describe("NodePath relative to the edited scene root. Use '.' for the root."),
   maxDepth: z.number().int().min(0).max(64).optional(),
-  maxNodes: z.number().int().min(1).max(10_000).optional(),
-  includeProperties: z.boolean().optional().describe("Include serialized property metadata and JSON-safe values."),
+  maxNodes: z.number().int().min(1).max(10_000).optional().describe(`Most nodes to list, those nearest the root first. Default ${DEFAULT_LISTED_NODES}.`),
+  includeProperties: z.boolean().optional().describe("Also return each node's property values, in the form godot_set_property takes. For one node pass its nodePath and maxDepth 0."),
 };
-export const godotGetSceneTree: ToolDef<typeof TreeShape, SceneTreeResult> = {
+/** What the addon reads when it is given no limit. */
+const DEFAULT_NODES_READ = 5_000;
+/** Reading properties holds up the editor, and fewer nodes than this fit in one result. */
+const DEFAULT_NODES_READ_WITH_PROPERTIES = 100;
+export const godotGetSceneTree: ToolDef<typeof TreeShape, ReturnType<typeof projectSceneTree>> = {
   name: "godot_get_scene_tree",
-  description: "Reads the live edited scene as a bounded Node tree. Narrow with nodePath/maxDepth for large scenes.",
+  description: "Lists the nodes of the live edited scene in tree order as 'NodePath: Type', with '= res://…' for an instanced scene. '(+N)' counts children that are not listed: the inside of an instanced scene, levels below maxDepth, and branches too large for one result. Pass such a NodePath as nodePath to list them.",
   requires: ["godot_bridge"],
   inputShape: TreeShape,
-  run: (args, ctx) => bridgeCall(ctx.bridge, BRIDGE_METHODS.sceneGetTree, args),
+  async run({ maxNodes, ...args }, ctx) {
+    const read = args.includeProperties ? maxNodes ?? DEFAULT_NODES_READ_WITH_PROPERTIES : Math.max(maxNodes ?? 0, DEFAULT_NODES_READ);
+    const tree = await bridgeCall<SceneTreeResult>(ctx.bridge, BRIDGE_METHODS.sceneGetTree, { ...args, maxNodes: read });
+    return mapData(tree, (data) => projectSceneTree(data, maxNodes));
+  },
 };
 
 const SelectionShape = {
   includeProperties: z.boolean().optional(),
   maxProperties: z.number().int().min(1).max(500).optional(),
 };
-export const godotInspectSelected: ToolDef<typeof SelectionShape, SelectionInspectResult> = {
+export const godotInspectSelected: ToolDef<typeof SelectionShape, ReturnType<typeof projectSelection>> = {
   name: "godot_inspect_selected",
-  description: "Inspects the nodes currently selected in Godot, including exact NodePaths, types, ownership, scripts, and optionally properties.",
+  description: "Inspects the nodes currently selected in Godot: exact NodePaths, types, ownership, scripts, and property values in the form godot_set_property takes.",
   requires: ["godot_bridge"],
   inputShape: SelectionShape,
-  run: (args, ctx) => bridgeCall(ctx.bridge, BRIDGE_METHODS.selectionInspect, args),
+  // Without a limit the addon stops at 100 properties, before the script and its exported variables of most Controls.
+  run: async ({ maxProperties = 500, ...args }, ctx) =>
+    mapData(await bridgeCall<SelectionInspectResult>(ctx.bridge, BRIDGE_METHODS.selectionInspect, { ...args, maxProperties }), projectSelection),
 };
 
 export const godotGetFilesystemStatus: ToolDef<typeof EmptyShape, FilesystemStatus> = {
@@ -77,29 +91,49 @@ export const godotRefreshFilesystem: ToolDef<typeof EmptyShape, FilesystemStatus
 const DependenciesShape = {
   path: z.string().describe("A res:// resource path, such as res://scenes/player.tscn."),
 };
-export const godotFindDependencies: ToolDef<typeof DependenciesShape, ResourceDependencyResult> = {
+export const godotFindDependencies: ToolDef<typeof DependenciesShape, unknown> = {
   name: "godot_find_dependencies",
-  description: "Returns ResourceLoader dependencies for one Godot resource with parsed path, type, UID, and raw dependency data.",
+  description: "Returns ResourceLoader dependencies for one Godot resource with their path and UID.",
   requires: ["godot_bridge"],
   inputShape: DependenciesShape,
-  run: (args, ctx) => bridgeCall(ctx.bridge, BRIDGE_METHODS.resourceGetDependencies, args),
+  run: async (args, ctx) =>
+    mapData(await bridgeCall<ResourceDependencyResult>(ctx.bridge, BRIDGE_METHODS.resourceGetDependencies, args), ({ path, dependencies }) => ({
+      path,
+      dependencies: dependencies.map((dependency) => ({ path: dependency.path, ...(dependency.uid ? { uid: dependency.uid } : {}) })),
+    })),
 };
 
 const ReflectShape = {
   className: z.string().optional().describe("Exact ClassDB class to inspect, e.g. CharacterBody2D."),
-  query: z.string().optional().describe("Class-name search when the exact class is unknown."),
-  limit: z.number().int().min(1).max(100).optional(),
-  includeInherited: z.boolean().optional(),
+  query: z.string().optional().describe("With className: member names or parts of them, separated by spaces. Alone: part of a class name."),
+  limit: z.number().int().min(1).max(500).optional(),
+  includeInherited: z.boolean().optional().describe("List the members of every parent class too."),
   includeProperties: z.boolean().optional(),
   includeMethods: z.boolean().optional(),
   includeSignals: z.boolean().optional(),
 };
-export const godotReflect: ToolDef<typeof ReflectShape, ReflectionResult> = {
+/** The most members of one kind that the addon returns. */
+const MAX_MEMBERS = 500;
+export const godotReflect: ToolDef<typeof ReflectShape, unknown> = {
   name: "godot_reflect",
-  description: "Queries the open editor's ClassDB before code is written, returning real inheritance, properties, methods, and signals instead of relying on remembered Godot APIs.",
+  description: "Reads real Godot APIs from the open editor's ClassDB before code is written; built-in types such as Dictionary, Signal or Vector2 are not in it. className lists the properties, methods, and signals that class itself declares. className with query finds members by name, inherited ones included, and names those that do not exist. query alone finds classes.",
   requires: ["godot_bridge"],
   inputShape: ReflectShape,
-  run: (args, ctx) => bridgeCall(ctx.bridge, BRIDGE_METHODS.reflectQuery, args, "full"),
+  async run({ className, query, includeInherited, limit, ...sections }, ctx) {
+    const reflect = (params: Record<string, unknown>) => bridgeCall<ReflectionResult>(ctx.bridge, BRIDGE_METHODS.reflectQuery, params, "full");
+    if (!className) return mapData(await reflect({ query: query?.replace(/\s+/g, ""), limit }), projectClassNames);
+
+    const words = (query?.toLowerCase().match(/\w+/g) ?? []).filter((word) => word !== className.toLowerCase());
+    const asked = words.length ? { limit: MAX_MEMBERS } : { ...sections, limit: limit ?? MAX_MEMBERS };
+    const chain: ReflectionResult["classes"] = [];
+    // One class per call: a list with inherited members ends at the limit, often before it reaches Node and Object.
+    for (let next: string = className; next; next = words.length || includeInherited ? chain[chain.length - 1].parent : "") {
+      const env = await reflect({ includeSignals: true, ...asked, className: next, includeInherited: false });
+      if (!env.ok) return env;
+      chain.push(env.data.classes[0]);
+    }
+    return ok(projectClasses(chain, words, asked.limit), { source: ctx.bridge.source, detailLevel: "full" });
+  },
 };
 
 const CaptureShape = {
@@ -182,7 +216,10 @@ export const godotSetProperty: ToolDef<typeof SetPropertyShape, unknown> = {
   write: true,
   writeTarget: "scene",
   inputShape: SetPropertyShape,
-  run: (args, ctx) => bridgeCall(ctx.bridge, BRIDGE_METHODS.editSetProperty, args),
+  run: async (args, ctx) =>
+    mapData(await bridgeCall<EditSetPropertyResult>(ctx.bridge, BRIDGE_METHODS.editSetProperty, args), (result) => ({
+      ...result, previous: projectValue(result.previous), value: projectValue(result.value),
+    })),
 };
 
 const CreateNodeShape = {
@@ -199,7 +236,7 @@ export const godotCreateNode: ToolDef<typeof CreateNodeShape, unknown> = {
   write: true,
   writeTarget: "scene",
   inputShape: CreateNodeShape,
-  run: (args, ctx) => bridgeCall(ctx.bridge, BRIDGE_METHODS.editCreateNode, args),
+  run: async (args, ctx) => mapData(await bridgeCall<EditCreateNodeResult>(ctx.bridge, BRIDGE_METHODS.editCreateNode, args), projectNode),
 };
 
 const DeleteNodeShape = { nodePath: z.string().describe("Exact NodePath to remove.") };
@@ -240,7 +277,7 @@ export const godotInstantiateScene: ToolDef<typeof InstantiateShape, unknown> = 
   write: true,
   writeTarget: "scene",
   inputShape: InstantiateShape,
-  run: (args, ctx) => bridgeCall(ctx.bridge, BRIDGE_METHODS.editInstantiateScene, args),
+  run: async (args, ctx) => mapData(await bridgeCall<EditInstantiateSceneResult>(ctx.bridge, BRIDGE_METHODS.editInstantiateScene, args), projectNode),
 };
 
 const RunShape = {

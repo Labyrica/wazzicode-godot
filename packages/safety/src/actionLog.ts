@@ -19,13 +19,18 @@ export async function appendAction(projectPath: string, entry: ActionLogEntry): 
 }
 
 export async function readActions(projectPath: string, limit = 100): Promise<ActionLogEntry[]> {
+  let raw: string;
   try {
     const file = (await resolveProjectPath(projectPath, ".godot-vibe/action_log.jsonl")).absolute;
-    const raw = await fs.readFile(file, "utf8");
-    const lines = raw.split("\n").filter(Boolean);
-    const tail = lines.slice(-limit);
-    return tail.map((l) => JSON.parse(l) as ActionLogEntry);
+    raw = await fs.readFile(file, "utf8");
   } catch {
     return [];
   }
+  return raw.split("\n").filter(Boolean).slice(-limit).flatMap((line) => {
+    try {
+      return [JSON.parse(line) as ActionLogEntry];
+    } catch {
+      return []; // A process killed in mid-write leaves a torn line; the others still count.
+    }
+  });
 }

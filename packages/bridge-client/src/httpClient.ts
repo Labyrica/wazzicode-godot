@@ -76,6 +76,8 @@ const METHOD_TIMEOUT_MS: Record<string, number> = {
 };
 
 const DEFAULT_TIMEOUT_MS = 20_000;
+/** The addon's own DISCOVERY_LEASE_MS. */
+const DISCOVERY_LEASE_MS = 5_000;
 const MIN_DISCOVERY_TOKEN_LENGTH = 32;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1"]);
 
@@ -117,6 +119,7 @@ export function readBridgeDiscovery(projectPath: string): BridgeDiscovery | null
       pid: d.pid as number,
       protocolVersion: d.protocolVersion,
       startedAt: d.startedAt as number,
+      ...(typeof d.heartbeatAt === "number" ? { heartbeatAt: d.heartbeatAt } : {}),
       token: d.token,
     };
   } catch {
@@ -164,6 +167,7 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
     port: number;
     expectProject?: string;
     godotPid?: number;
+    heartbeatAt?: number;
     token?: string;
     bridgeKnown: boolean;
   } {
@@ -183,6 +187,7 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         port: disco.port,
         expectProject: expectedProject,
         godotPid: disco.pid > 0 ? disco.pid : undefined,
+        heartbeatAt: disco.heartbeatAt,
         token: disco.token,
         bridgeKnown: true,
       };
@@ -213,7 +218,7 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         settled = true;
         resolve(r);
       };
-      const finishTransportFailure = (message: string) => {
+      const finishTransportFailure = (message: string, refused = false) => {
         const classify = () => {
           if (allowDiscoveryHandoff && explicitPort === undefined && projectPath) {
             cached = null;
@@ -229,7 +234,9 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
             }
           }
           const editorExited = t.godotPid !== undefined && processHasExited(t.godotPid);
-          const code = t.bridgeKnown && !editorExited ? "GODOT_RELOADING" : "GODOT_NOT_CONNECTED";
+          // A busy editor still accepts connections. After a crash its pid can belong to another process.
+          const abandoned = refused && t.heartbeatAt !== undefined && Date.now() - t.heartbeatAt > DISCOVERY_LEASE_MS;
+          const code = t.bridgeKnown && !editorExited && !abandoned ? "GODOT_RELOADING" : "GODOT_NOT_CONNECTED";
           finish({
             id: body.id,
             ok: false,
@@ -336,7 +343,7 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
           return;
         }
         // On a native abort the socket can close just before the OS reaps the editor.
-        finishTransportFailure(e?.message ?? "Bridge call failed.");
+        finishTransportFailure(e?.message ?? "Bridge call failed.", e?.code === "ECONNREFUSED");
       });
 
       req.write(payload);

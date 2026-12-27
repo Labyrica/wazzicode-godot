@@ -16,6 +16,8 @@ export interface BridgeDiscovery {
   pid: number;
   protocolVersion: string;
   startedAt: number;
+  /** The addon renews this every second. */
+  heartbeatAt?: number;
   token: string;
 }
 

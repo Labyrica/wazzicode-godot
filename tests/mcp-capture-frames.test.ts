@@ -2,7 +2,7 @@ import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { BRIDGE_METHODS, type BridgeMethod } from "@gvibe/core";
+import { BRIDGE_METHODS, type BridgeMethod, type BridgeResponse } from "@gvibe/core";
 import { buildContext, type ToolContext } from "@gvibe/mcp-server";
 import { godotCaptureFrames, type CaptureFramesResult } from "../packages/mcp-server/src/tools/godotCaptureFrames.js";
 
@@ -177,6 +177,42 @@ describe("godot_capture_frames", () => {
       expect(envelope.error.code).toBe("CAPTURE_UNAVAILABLE");
       expect(envelope.error.message).toBe("Runtime frame capture requires a display server.");
     }
+  });
+
+  it("waits for a game that was just started instead of asking to start it", async () => {
+    const ctx = await playingContext();
+    const original = ctx.bridge.call.bind(ctx.bridge);
+    let refusals = 0;
+    ctx.bridge.call = async <T>(method: BridgeMethod, params: Record<string, unknown> = {}) => {
+      const response = await original<Record<string, unknown>>(method, params);
+      if (response.ok && method === BRIDGE_METHODS.debugCaptureFrames && refusals < 3) {
+        refusals += 1;
+        Object.assign(response.result, { captureId: "", state: "not_running", capturedCount: 0, frames: [], error: "The runtime probe is not connected." });
+      }
+      return response as BridgeResponse<T>;
+    };
+
+    const envelope = await capture(ctx, { returnImages: "none", save: false });
+
+    expect(refusals).toBe(3);
+    expect(envelope.data.actual.frames).toBe(8);
+  });
+
+  it("does not wait for frames of a game that is paused in the debugger", async () => {
+    const ctx = await playingContext();
+    const original = ctx.bridge.call.bind(ctx.bridge);
+    ctx.bridge.call = async <T>(method: BridgeMethod, params: Record<string, unknown> = {}) => {
+      const response = await original<Record<string, unknown>>(method, params);
+      if (response.ok && method === BRIDGE_METHODS.debugCaptureFrames) Object.assign(response.result, { state: "pending", capturedCount: 0, frames: [] });
+      if (response.ok && method === BRIDGE_METHODS.debugSnapshot) response.result.breaked = true;
+      return response as BridgeResponse<T>;
+    };
+
+    const started = Date.now();
+    const envelope = await godotCaptureFrames.run({ save: false }, ctx);
+
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(envelope).toMatchObject({ ok: false, error: { code: "CAPTURE_UNAVAILABLE", message: expect.stringContaining("paused in the debugger") } });
   });
 
   it("emits one progress notification per collected frame when the client asked for progress", async () => {

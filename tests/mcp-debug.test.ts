@@ -41,6 +41,7 @@ interface DebugBridgeOptions {
   activeScene?: string;
   stopSignalDelaySnapshots?: number;
   snapshotDelayMs?: number;
+  pausedInDebugger?: boolean;
 }
 
 function debugBridge(options: DebugBridgeOptions = {}): { bridge: BridgeClient; calls: BridgeMethod[]; callParams: Array<{ method: BridgeMethod; params: Record<string, unknown> }> } {
@@ -100,7 +101,7 @@ function debugBridge(options: DebugBridgeOptions = {}): { bridge: BridgeClient; 
         runtimeEverConnected ||= runtimeConnected;
         if (runtimeConnected && !options.samples) {
           const cursor = generatedSamples.length + 1;
-          generatedSamples.push(sample(cursor, { timestampMs: 1_000 + cursor * 400 }));
+          generatedSamples.push(sample(cursor, { timestampMs: 500 + cursor * 400 }));
         }
         if (params.requestScreenshot === true && runtimeConnected) {
           screenshotId = "capture-1";
@@ -124,7 +125,7 @@ function debugBridge(options: DebugBridgeOptions = {}): { bridge: BridgeClient; 
           sessionId: runStarted ? 1 : null,
           runtimeConnected,
           playing,
-          breaked: false,
+          breaked: options.pausedInDebugger === true && playing,
           startedAtMs,
           stoppedAtMs: playing || postStopSnapshots <= (options.stopSignalDelaySnapshots ?? 0) ? null : 2_000,
           eventCursor: eventPool.at(-1)?.cursor ?? 0,
@@ -211,7 +212,7 @@ describe("godot_debug_run", () => {
       cursor: 7, source: "runtime", severity: "error", kind: "script_error",
       message: "Invalid call", file: "res://player.gd", line: 12, function: "_process", timestampMs: 1_200,
     };
-    const slow = sample(1, { timestampMs: 1_000, fps: 20, processMs: 70, physicsMs: 30, orphanNodeCount: 1 });
+    const slow = sample(1, { timestampMs: 900, fps: 20, processMs: 70, physicsMs: 30, orphanNodeCount: 1 });
     const stableSlow = sample(2, { timestampMs: 2_100, fps: 20, processMs: 70, physicsMs: 30, orphanNodeCount: 1 });
     const { bridge } = debugBridge({ events: [repeated], samples: [slow, stableSlow] });
     const envelope = await executeTool(godotDebugRun, { observeMs: 250, targetFps: 60 }, buildContext({ bridgeOverride: bridge, projectPath: root }));
@@ -262,6 +263,21 @@ describe("godot_debug_run", () => {
       expect(envelope.data.performance).not.toHaveProperty("physicsMs");
       expect(envelope.data.performance.findings).toEqual([]);
     }
+  });
+
+  it("does not hold the start of a slowly loading game against its performance", async () => {
+    const root = await project();
+    // Recorded from a game that needed 3.7 s until its first frame.
+    const recorded = ([
+      [3_726, 1, 0], [3_981, 1, 7.338], [4_231, 32, 24.243], [4_481, 32, 24.243], [4_731, 32, 24.243], [4_981, 32, 24.243],
+      [5_231, 119, 9.039], [5_481, 119, 9.039],
+    ] as const).map(([timestampMs, fps, processMs], index) => sample(index + 1, { timestampMs, fps, processMs }));
+    const launched = await executeTool(godotDebugRun, { observeMs: 250 }, buildContext({ bridgeOverride: debugBridge({ samples: recorded }).bridge, projectPath: root }));
+    expect(launched).toMatchObject({ ok: true, data: { verdict: "clean", performance: { sampleCount: 8, fps: { min: 119, max: 119 }, frameMs: { max: 9.04 }, findings: [] } } });
+
+    // A game that was already running has its start behind it.
+    const attached = await executeTool(godotDebugRun, { observeMs: 250 }, buildContext({ bridgeOverride: debugBridge({ existing: true }).bridge, projectPath: root }));
+    expect(attached).toMatchObject({ ok: true, data: { performance: { sampleCount: 4, fps: { min: 60, max: 60 } } } });
   });
 
   it("best-effort stops a run it launched when snapshot collection fails", async () => {
@@ -349,7 +365,7 @@ describe("godot_debug_run", () => {
   it("captures after observation without treating capture-induced frame time as performance evidence", async () => {
     const root = await project();
     const stable = [
-      sample(1, { timestampMs: 1_000, fps: 60, processMs: 8 }),
+      sample(1, { timestampMs: 900, fps: 60, processMs: 8 }),
       sample(2, { timestampMs: 2_100, fps: 60, processMs: 8 }),
     ];
     const captureSpike = sample(3, { timestampMs: 2_200, fps: 112, processMs: 193.296 });
@@ -400,23 +416,63 @@ describe("godot_debug_run", () => {
     }
     const snapshots = callParams.filter((call) => call.method === BRIDGE_METHODS.debugSnapshot);
     expect(snapshots.length).toBeLessThan(10);
-    expect(snapshots).toEqual(expect.arrayContaining([expect.objectContaining({ params: expect.objectContaining({ sinceEventCursor: 500, maxEvents: 1 }) })]));
+    expect(snapshots).toEqual(expect.arrayContaining([expect.objectContaining({ params: expect.objectContaining({ sinceEventCursor: 500 }) })]));
   });
 
-  it("returns unverified when an event bound truncates otherwise clean evidence", async () => {
+  it("shows what the game printed and still finds an error behind hundreds of printed lines", async () => {
     const root = await project();
-    const events: DebugEvent[] = Array.from({ length: 3 }, (_, index) => ({
-      cursor: index + 1, source: "runtime", severity: "info", kind: "print",
-      message: `trace ${index + 1}`, file: "", line: 0, function: "", timestampMs: 1_000 + index,
-    }));
-    const { bridge } = debugBridge({ events });
-    const envelope = await executeTool(godotDebugRun, { observeMs: 250, maxEvents: 2, capture: false }, buildContext({ bridgeOverride: bridge, projectPath: root }));
+    const event = (cursor: number, override: Partial<DebugEvent>): DebugEvent => ({
+      cursor, source: "runtime", severity: "info", kind: "message", message: "", file: "", line: 0, function: "", timestampMs: 1_000 + cursor, ...override,
+    });
+    const events = [
+      event(1, { source: "editor", message: "Loading editor layout...\n" }),
+      ...Array.from({ length: 3 }, (_, index) => event(index + 2, { message: "ready\n" })),
+      ...Array.from({ length: 450 }, (_, index) => event(index + 5, { message: `frame ${index + 1}\n` })),
+      event(455, { severity: "error", kind: "script", message: "Cannot call method 'queue_free' on a null value.", file: "res://enemy.gd", line: 12, function: "_hit" }),
+    ];
+    const envelope = await executeTool(godotDebugRun, { observeMs: 250, capture: false }, buildContext({ bridgeOverride: debugBridge({ events }).bridge, projectPath: root }));
 
-    expect(envelope.ok).toBe(true);
-    if (envelope.ok) {
-      expect(envelope.data.verdict).toBe("unverified");
-      expect(envelope.data.diagnostics).toMatchObject({ infoCount: 2, truncatedEvents: 1, omittedIssueGroups: 0, issues: [] });
-    }
+    expect(envelope).toMatchObject({ ok: true, data: { verdict: "issues", diagnostics: { errorCount: 1, infoCount: 454, truncatedEvents: 0, issues: [{ file: "res://enemy.gd", line: 12, function: "_hit" }] } } });
+    if (!envelope.ok) return;
+    expect(envelope.data.output).toHaveLength(41);
+    expect(envelope.data.output?.slice(0, 3)).toEqual(["ready (x3)", "frame 1", "frame 2"]);
+    expect(envelope.data.output?.slice(19, 22)).toEqual(["frame 19", "(411 more)", "frame 431"]);
+    expect(envelope.data.output?.at(-1)).toBe("frame 450");
+  });
+
+  it("counts a warning that repeats every frame without losing the error after it", async () => {
+    const root = await project();
+    const events: DebugEvent[] = Array.from({ length: 301 }, (_, index) => ({
+      cursor: index + 1, source: "runtime", severity: index < 300 ? "warning" : "error", kind: "engine",
+      message: index < 300 ? "Every frame" : "Only once", file: "res://main.gd", line: 3, function: "_process", timestampMs: 1_000 + index,
+    }));
+    const envelope = await executeTool(godotDebugRun, { observeMs: 250, maxEvents: 2, capture: false }, buildContext({ bridgeOverride: debugBridge({ events }).bridge, projectPath: root }));
+
+    expect(envelope).toMatchObject({ ok: true, data: { diagnostics: { errorCount: 1, warningCount: 300, truncatedEvents: 0, issues: [{ message: "Only once", count: 1 }, { message: "Every frame", count: 300 }] } } });
+  });
+
+  it("stops observing a game that the debugger paused", async () => {
+    const root = await project();
+    const error: DebugEvent = { cursor: 1, source: "runtime", severity: "error", kind: "script", message: "Invalid call", file: "res://main.gd", line: 7, function: "_ready", timestampMs: 700 };
+    const { bridge, callParams } = debugBridge({ source: "godot_bridge", events: [error], pausedInDebugger: true });
+    const started = Date.now();
+    const envelope = await executeTool(godotDebugRun, { observeMs: 10_000 }, buildContext({ bridgeOverride: bridge, projectPath: root }));
+
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(envelope).toMatchObject({
+      ok: true,
+      data: {
+        verdict: "issues",
+        lifecycle: { stopped: true, playingAfter: false },
+        diagnostics: { issues: [{ message: "Invalid call", line: 7 }, { kind: "debugger_break", message: expect.stringContaining("The script error paused") }] },
+        screenshot: { available: false, captureError: expect.stringContaining("paused in the debugger") },
+      },
+    });
+    expect(callParams.some((call) => call.params.requestScreenshot === true)).toBe(false);
+
+    // A script that does not compile stops the game before the runtime probe can report anything.
+    const silent = await executeTool(godotDebugRun, { observeMs: 10_000 }, buildContext({ bridgeOverride: debugBridge({ connectAfterSnapshots: 1_000, pausedInDebugger: true }).bridge, projectPath: root }));
+    expect(silent).toMatchObject({ ok: true, data: { verdict: "issues", diagnostics: { issues: [{ kind: "debugger_break", message: expect.stringContaining("godot_verify") }] } } });
   });
 
   it("attaches to an existing run without restarting or stopping it", async () => {
@@ -428,6 +484,18 @@ describe("godot_debug_run", () => {
     if (envelope.ok) expect(envelope.data.lifecycle).toEqual({ startedByTool: false, attachedToExisting: true, stopRequested: false, stopped: false, playingAfter: true });
     expect(calls).not.toContain(BRIDGE_METHODS.playRun);
     expect(calls).not.toContain(BRIDGE_METHODS.playStop);
+  });
+
+  it("stops the game and frees the project as soon as the call is cancelled", async () => {
+    const root = await project();
+    const { bridge, calls } = debugBridge({ source: "godot_bridge" });
+    const caller = new AbortController();
+    const started = Date.now();
+    setTimeout(() => caller.abort(), 100);
+    await executeTool(godotDebugRun, { observeMs: 15_000 }, { ...buildContext({ bridgeOverride: bridge, projectPath: root }), signal: caller.signal });
+
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(calls).toContain(BRIDGE_METHODS.playStop);
   });
 
   it("does not stop a replacement run when the owned run changes during cleanup", async () => {

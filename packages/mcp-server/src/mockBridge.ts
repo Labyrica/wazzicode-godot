@@ -24,7 +24,7 @@ export function createMockBridgeClient(): BridgeClient {
     "filesystem.status": () => ({ scanning: false, importing: false, progress: 1, indexedFiles: 37 }),
     "filesystem.scan": () => ({ scanning: true, importing: false, progress: 0, indexedFiles: 37, requested: true }),
     "resource.getDependencies": () => ({ path: "res://scenes/main.tscn", dependencies: [{ path: "res://scripts/player.gd", type: "Script", uid: "uid://mock", raw: "uid://mock::Script::res://scripts/player.gd" }], count: 1 }),
-    "reflect.query": () => ({ query: "CharacterBody2D", classes: [{ name: "CharacterBody2D", parent: "PhysicsBody2D", instantiable: true, properties: [], methods: [], signals: [] }], count: 1 }),
+    "reflect.query": ({ className = "CharacterBody2D" }) => ({ query: className, classes: [className === "CharacterBody2D" ? { name: className, parent: "PhysicsBody2D", instantiable: true, properties: [], methods: [], signals: [] } : { name: className, parent: "", instantiable: false, properties: [], methods: [], signals: [] }], count: 1 }),
     "viewport.capture2D": () => screenshot("2d", [42, 126, 176]),
     "viewport.capture3D": () => screenshot("3d", [56, 95, 150]),
     "scene.open": () => ({ path: "res://scenes/main.tscn", opened: true }),
@@ -67,7 +67,7 @@ export function createMockBridgeClient(): BridgeClient {
       }
       const sample = playing ? [{
         cursor: sampleCursor,
-        timestampMs: Date.now(),
+        timestampMs: sampleCursor * 1_000,
         fps: 60,
         processMs: 8.25,
         physicsMs: 2.5,

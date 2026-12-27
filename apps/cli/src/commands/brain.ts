@@ -9,7 +9,7 @@ export async function runBrain(options: GlobalOptions, parsed: ParsedArgs): Prom
     const freshness = ensured ? result as EnsureBrainCurrentResult : undefined;
     const output = {
       project: options.project,
-      generatedAt: result.brain.generatedAt,
+      generatedAt: result.knowledgeBase.manifest.generatedAt,
       files: result.knowledgeBase.manifest.coverage.counts.files,
       entities: result.knowledgeBase.manifest.coverage.counts.entities,
       relations: result.knowledgeBase.manifest.coverage.counts.relations,

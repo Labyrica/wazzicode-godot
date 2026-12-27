@@ -110,17 +110,25 @@ export function renderKnowledgeIndexMarkdown(brain: KnowledgeBase): string {
   appendEntities(lines, "Global classes", classesWithFacts(kinds.get("class") ?? [], "globalClass", true), 80);
   appendEntities(lines, "Scenes", kinds.get("scene") ?? [], 50);
   appendEntities(lines, "Resources", kinds.get("resource") ?? [], 50);
-  appendEntities(lines, "Modules", kinds.get("module") ?? [], 80);
+  appendEntities(lines, "Modules", (kinds.get("module") ?? []).sort((a, b) => depth(a) - depth(b)), 80);
   appendEntities(lines, "Addons", kinds.get("addon") ?? [], 40);
   lines.push(
     "## Interpretation",
     "",
     "- Text-derived GDScript and Godot resource edges carry provenance and confidence; they are intentionally conservative.",
-    "- `extends` represents script inheritance, `references` covers preloads and external resources, and `instantiates` identifies packed-scene instances.",
-    "- Query with `queryBrain(projectPath, { query, kinds, limit })` for ranked entities and bounded graph neighbors.",
+    "- `extends` represents script inheritance, `references` covers loaded or named resource paths, global classes, and autoloads, and `instantiates` identifies packed-scene instances.",
+    "- Query with `godot_query_project_brain` for ranked entities and bounded graph neighbors.",
     "",
   );
   return lines.join("\n");
+}
+
+/** The project's own top modules, as listed by renderKnowledgeIndexMarkdown. */
+export function modulesInKnowledgeIndex(indexMarkdown: string, limit: number): string[] {
+  const section = /^## Modules\n\n((?:- .+\n)+)/m.exec(indexMarkdown)?.[1] ?? "";
+  return [...section.matchAll(/^- `res:\/\/(?!addons\/)(.+)`$/gm)]
+    .slice(0, limit)
+    .map(([, directory]) => path.posix.basename(directory));
 }
 
 export const DEFAULT_CONVENTIONS_MD = `# Project Conventions
@@ -146,12 +154,19 @@ function appendPaths(lines: string[], title: string, values: string[], limit: nu
   lines.push("");
 }
 
+/** The project's own entities come first, so that addons cannot push them past the limit. */
 function appendEntities(lines: string[], title: string, entities: KnowledgeEntity[], limit: number): void {
   if (!entities.length) return;
+  const own = entities.filter((entity) => entity.scope === "first-party");
+  const listed = [...own, ...entities.filter((entity) => entity.scope !== "first-party")].slice(0, limit);
   lines.push(`## ${title}`, "");
-  for (const entity of entities.slice(0, limit)) lines.push(`- \`${entity.path ?? entity.name}\``);
+  for (const entity of listed) lines.push(`- \`${entity.path ?? entity.name}\``);
   if (entities.length > limit) lines.push(`- …${entities.length - limit} more in \`entities.jsonl\``);
   lines.push("");
+}
+
+function depth(entity: KnowledgeEntity): number {
+  return entity.path?.split("/").length ?? 0;
 }
 
 function groupByKind(entities: KnowledgeEntity[]): Map<string, KnowledgeEntity[]> {

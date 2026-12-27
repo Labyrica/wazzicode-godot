@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { resolveProjectPath } from "@gvibe/safety";
+import { isUid, readUidPaths } from "./uids.js";
 
 export interface GodotAutoload {
   name: string;
@@ -70,6 +71,11 @@ export async function detectGodotProject(projectPath: string): Promise<GodotProj
     });
   }
   result.autoloads.sort((a, b) => a.name.localeCompare(b.name));
+  if ([result.mainScene ?? "", ...result.autoloads.map((autoload) => autoload.path)].some(isUid)) {
+    const paths = await readUidPaths(projectPath);
+    if (result.mainScene) result.mainScene = paths.get(result.mainScene) ?? result.mainScene;
+    for (const autoload of result.autoloads) autoload.path = paths.get(autoload.path) ?? autoload.path;
+  }
   result.inputActions = [...(parsed.sections.get("input")?.keys() ?? [])].sort();
   result.usesDotnet = result.features.some((feature) => /\bc#\b|mono|dotnet/i.test(feature))
     || await hasFileWithExtension(projectPath, ".csproj");

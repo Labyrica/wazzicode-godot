@@ -1,11 +1,16 @@
 import { promises as fs } from "node:fs";
+import path from "node:path";
 import { resolveProjectPath } from "@gvibe/safety";
 import { detectGodotProject, type GodotAutoload, type GodotProjectDetection } from "./detect.js";
 import { analyzeScripts, type ScriptHeuristics } from "./heuristics.js";
 import { buildKnowledgeBase } from "./knowledge-builder.js";
 import {
   atomicWriteFile,
+  KNOWLEDGE_SCHEMA_VERSION,
   type KnowledgeBase,
+  type KnowledgeManifest,
+  markBrainClean,
+  withoutDirt,
   readKnowledgeBase,
   withKnowledgeProjectLock,
   writeKnowledgeBase,
@@ -13,10 +18,12 @@ import {
 import { scanProject, type ProjectScan } from "./scan.js";
 import {
   DEFAULT_CONVENTIONS_MD,
+  modulesInKnowledgeIndex,
   renderBrainMarkdown,
   renderClaudeContextMarkdown,
   renderKnowledgeIndexMarkdown,
 } from "./templates.js";
+import { isUid, uidPathsSavedAt } from "./uids.js";
 
 export interface Brain {
   generatedAt: number;
@@ -58,7 +65,9 @@ export interface EnsureBrainCurrentOptions {
   maxFiles?: number;
 }
 
-export interface EnsureBrainCurrentResult extends BrainGenerationResult {
+export interface EnsureBrainCurrentResult {
+  knowledgeBase: KnowledgeBase;
+  written: string[];
   refreshed: boolean;
   reason: BrainFreshnessReason;
 }
@@ -73,7 +82,6 @@ export interface BrainFreshnessStatus {
 interface BrainFreshnessInspection {
   status: BrainFreshnessStatus;
   knowledgeBase: KnowledgeBase | null;
-  brain: Brain | null;
   maxFiles?: number;
   scan?: ProjectScan;
 }
@@ -91,11 +99,26 @@ export async function generateBrain(opts: BrainGenerationOptions): Promise<Brain
   return withKnowledgeProjectLock(opts.projectPath, () => generateBrainUnlocked(opts));
 }
 
-export async function ensureBrainCurrent(
+/** Checks that wait for the lock and have not looked at the project yet, so later callers can share them. */
+const waitingChecks = new Map<string, Promise<EnsureBrainCurrentResult>>();
+
+/** The result is shared between callers that ask at the same time; treat it as read-only. */
+export function ensureBrainCurrent(
   projectPath: string,
   opts: EnsureBrainCurrentOptions = {},
 ): Promise<EnsureBrainCurrentResult> {
-  return withKnowledgeProjectLock(projectPath, () => ensureBrainCurrentUnlocked(projectPath, opts));
+  const key = `${path.resolve(projectPath)}\0${opts.maxFiles ?? ""}`;
+  const waiting = waitingChecks.get(key);
+  if (waiting) return waiting;
+  const check = withKnowledgeProjectLock(projectPath, () => {
+    waitingChecks.delete(key);
+    return ensureBrainCurrentUnlocked(projectPath, opts);
+  }).catch((error: unknown) => {
+    if (waitingChecks.get(key) === check) waitingChecks.delete(key);
+    throw error;
+  });
+  waitingChecks.set(key, check);
+  return check;
 }
 
 export async function inspectBrainFreshness(
@@ -105,20 +128,16 @@ export async function inspectBrainFreshness(
   return (await inspectBrainFreshnessUnlocked(projectPath, opts)).status;
 }
 
-export async function readBrain(projectPath: string): Promise<Brain | null> {
-  try {
-    const file = (await resolveProjectPath(projectPath, ".godot-vibe/brain/project.json")).absolute;
-    return JSON.parse(await fs.readFile(file, "utf8")) as Brain;
-  } catch {
-    return null;
-  }
-}
-
-export async function brainAgeMs(projectPath: string): Promise<number | null> {
-  const knowledge = await readKnowledgeBase(projectPath);
-  if (knowledge) return Date.now() - knowledge.manifest.generatedAt;
-  const brain = await readBrain(projectPath);
-  return brain ? Date.now() - brain.generatedAt : null;
+/** Reads only the small files of the last saved map, whose graph can be tens of megabytes. Throws without one. */
+export async function readKnowledgeOverview(
+  projectPath: string,
+  moduleLimit: number,
+): Promise<{ manifest: KnowledgeManifest; modules: string[] }> {
+  const [manifestRaw, index] = await Promise.all(["manifest.json", "index.md"].map(async (name) =>
+    fs.readFile((await resolveProjectPath(projectPath, `.godot-vibe/brain/${name}`)).absolute, "utf8")));
+  const manifest = JSON.parse(manifestRaw) as KnowledgeManifest;
+  if (manifest.schemaVersion !== KNOWLEDGE_SCHEMA_VERSION) throw new Error("the saved project map has another schema version");
+  return { manifest, modules: modulesInKnowledgeIndex(index, moduleLimit) };
 }
 
 async function generateBrainUnlocked(opts: BrainGenerationOptions): Promise<BrainGenerationResult> {
@@ -135,6 +154,11 @@ async function ensureBrainCurrentUnlocked(
 ): Promise<EnsureBrainCurrentResult> {
   const inspected = await inspectBrainFreshnessUnlocked(projectPath, opts);
   if (!inspected.knowledgeBase) return refresh(projectPath, inspected.maxFiles, "absent");
+  if (inspected.status.reason === "dirty" && inspected.scan) {
+    // Something changed through our tools, but no source of the map did.
+    const knowledgeBase = await markBrainClean(projectPath, inspected.knowledgeBase);
+    return { knowledgeBase, written: [], refreshed: false, reason: "current" };
+  }
   if (inspected.status.reason === "changed") {
     const detection = await detectGodotProject(projectPath);
     const generated = await generateBrainFromScan(
@@ -148,7 +172,6 @@ async function ensureBrainCurrentUnlocked(
     return refresh(projectPath, inspected.maxFiles, inspected.status.reason);
   }
   return {
-    brain: inspected.brain!,
     knowledgeBase: inspected.knowledgeBase,
     written: [],
     refreshed: false,
@@ -165,7 +188,6 @@ async function inspectBrainFreshnessUnlocked(
     return {
       status: { exists: false, stale: false, reason: "absent" },
       knowledgeBase: null,
-      brain: null,
       maxFiles: opts.maxFiles,
     };
   }
@@ -174,21 +196,20 @@ async function inspectBrainFreshnessUnlocked(
   const stale = (reason: Exclude<BrainFreshnessReason, "current" | "absent">): BrainFreshnessInspection => ({
     status: { exists: true, stale: true, reason, ageMs },
     knowledgeBase,
-    brain: null,
     maxFiles,
   });
-  if (knowledgeBase.manifest.dirty.value) return stale("dirty");
   if (!(await generatedFilesAreCurrent(projectPath, knowledgeBase))) return stale("incomplete");
   const scan = await scanProject(projectPath, { maxFiles });
-  if (scan.coverage.sourceFingerprint !== knowledgeBase.manifest.fingerprint.source) {
+  if (
+    scan.coverage.sourceFingerprint !== knowledgeBase.manifest.fingerprint.source
+    || (namesUnknownUids(knowledgeBase) && await uidPathsSavedAt(projectPath) > knowledgeBase.manifest.generatedAt)
+  ) {
     return { ...stale("changed"), scan };
   }
-  const brain = await readBrain(projectPath);
-  if (!brain) return stale("incomplete");
+  if (knowledgeBase.manifest.dirty.value) return { ...stale("dirty"), scan };
   return {
     status: { exists: true, stale: false, reason: "current", ageMs },
     knowledgeBase,
-    brain,
     maxFiles,
     scan,
   };
@@ -199,7 +220,7 @@ async function buildBrainFromScan(
   detection: GodotProjectDetection,
   scan: ProjectScan,
 ): Promise<Brain> {
-  const architecture = await analyzeScripts(projectPath, scan.scripts);
+  const architecture = await analyzeScripts(projectPath, scan.scripts, detection.autoloads.map(({ name }) => name));
   return {
     generatedAt: Date.now(),
     identity: {
@@ -229,7 +250,7 @@ async function generateBrainFromScan(
   scan: ProjectScan,
 ): Promise<BrainGenerationResult> {
   const brain = await buildBrainFromScan(opts.projectPath, detection, scan);
-  const { knowledgeBase } = await buildKnowledgeBase(opts.projectPath, brain, scan);
+  const { knowledgeBase, serialized } = await buildKnowledgeBase(opts.projectPath, brain, scan);
   const written: string[] = [];
   if (opts.write ?? true) {
     const [
@@ -247,12 +268,12 @@ async function generateBrainFromScan(
     ]);
     await fs.mkdir(directory, { recursive: true });
     await Promise.all([
-      atomicWriteFile(projectPath, `${JSON.stringify(brain, null, 2)}\n`),
+      atomicWriteFile(projectPath, `${JSON.stringify(brain)}\n`),
       atomicWriteFile(overviewPath, renderBrainMarkdown(brain, knowledgeBase.manifest)),
       atomicWriteFile(contextPath, renderClaudeContextMarkdown(brain, knowledgeBase.manifest)),
     ]);
     written.push(projectPath, overviewPath, contextPath);
-    written.push(...await writeKnowledgeBase(opts.projectPath, knowledgeBase, renderKnowledgeIndexMarkdown(knowledgeBase)));
+    written.push(...await writeKnowledgeBase(opts.projectPath, knowledgeBase, renderKnowledgeIndexMarkdown(knowledgeBase), serialized));
     if (!(await fileExists(conventionsPath))) {
       await atomicWriteFile(conventionsPath, DEFAULT_CONVENTIONS_MD);
       written.push(conventionsPath);
@@ -270,6 +291,12 @@ async function refresh(
   return { ...generated, refreshed: true, reason };
 }
 
+/** Such a map was generated before Godot saved the ids of the project's resources. */
+function namesUnknownUids(knowledgeBase: KnowledgeBase): boolean {
+  return knowledgeBase.entities.some((entity) => isUid(entity.path ?? "")
+    || (entity.kind === "project" && entity.facts.some(({ value }) => typeof value === "string" && isUid(value))));
+}
+
 async function generatedFilesAreCurrent(projectPath: string, knowledgeBase: KnowledgeBase): Promise<boolean> {
   try {
     const [indexPath, generatedProjectPath] = await Promise.all([
@@ -278,7 +305,7 @@ async function generatedFilesAreCurrent(projectPath: string, knowledgeBase: Know
     ]);
     const index = await fs.readFile(indexPath, "utf8");
     await fs.access(generatedProjectPath);
-    return index === renderKnowledgeIndexMarkdown(knowledgeBase);
+    return index === renderKnowledgeIndexMarkdown(withoutDirt(knowledgeBase));
   } catch {
     return false;
   }

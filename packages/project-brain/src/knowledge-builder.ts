@@ -1,4 +1,3 @@
-import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { Brain } from "./brain.js";
 import type { CSharpAnalysis, GDScriptAnalysis } from "./heuristics.js";
@@ -13,10 +12,11 @@ import {
   type KnowledgeRelation,
   type KnowledgeRelationKind,
   type KnowledgeScope,
-  knowledgeContentFingerprint,
+  serializeKnowledge,
+  type SerializedKnowledge,
   sha256,
 } from "./knowledge.js";
-import { type ProjectFile, type ProjectScan, resourcePathToAbsolute } from "./scan.js";
+import { type ProjectFile, type ProjectScan, readProjectFiles } from "./scan.js";
 
 export interface GodotResourceDependency {
   id: string;
@@ -28,6 +28,7 @@ export interface GodotResourceDependency {
 
 export interface KnowledgeBuildResult {
   knowledgeBase: KnowledgeBase;
+  serialized: SerializedKnowledge;
   readErrors: Array<{ path: string; message: string }>;
 }
 
@@ -114,6 +115,17 @@ export async function buildKnowledgeBase(
     }
   }
 
+  const autoloadIds = new Map<string, string>();
+  for (const autoload of brain.engine.autoloads) {
+    const id = classByScript.get(autoload.path)?.[0]
+      ?? assetIds.get(autoload.path)
+      ?? ensureExternalEntity(entities, entityIds, kindFromResourcePath(autoload.path), autoload.name, autoload.path, observedAt);
+    autoloadIds.set(autoload.name, id);
+    entities.find((entity) => entity.id === id)!.facts.push(
+      fact("autoload", autoload.name, settingsProvenance("project.godot", "autoload"), observedAt),
+    );
+  }
+
   for (const script of brain.architecture.gdScripts) {
     const sourceId = classByScript.get(script.path)?.[0] ?? assetIds.get(script.path);
     if (!sourceId) continue;
@@ -129,12 +141,13 @@ export async function buildKnowledgeBase(
             script.extendsPath,
             observedAt,
           )
-        : classByName.get(script.extends)?.[0]
+        : classByName.get(script.extends.split(".")[0])?.[0]
           ?? ensureExternalEntity(entities, entityIds, "class", script.extends, undefined, observedAt);
       addRelation(relations, relationKeys, "extends", sourceId, targetId, gdscript(script.path, script.extendsLine ?? 1), observedAt, 0.98);
     }
     for (const dependency of script.dependencies) {
       if (dependency.loader === "extends") continue;
+      if (dependency.loader === "path" && !assetIds.has(dependency.path)) continue;
       const targetId = assetIds.get(dependency.path)
         ?? ensureExternalEntity(
           entities,
@@ -150,9 +163,25 @@ export async function buildKnowledgeBase(
         "references",
         sourceId,
         targetId,
-        gdscript(script.path, dependency.line, `${dependency.loader}(\"${dependency.path}\")`),
+        gdscript(
+          script.path,
+          dependency.line,
+          dependency.loader === "path" ? `"${dependency.path}"` : `${dependency.loader}("${dependency.path}")`,
+        ),
         observedAt,
         0.98,
+      );
+    }
+    for (const reference of script.references) {
+      addRelation(
+        relations,
+        relationKeys,
+        "references",
+        sourceId,
+        autoloadIds.get(reference.name) ?? classByName.get(reference.name)![0],
+        gdscript(script.path, reference.line, reference.evidence),
+        observedAt,
+        0.9,
       );
     }
   }
@@ -160,24 +189,20 @@ export async function buildKnowledgeBase(
   for (const script of brain.architecture.csharpScripts) {
     for (const declaration of script.classes) {
       if (!declaration.base) continue;
-      const sourceId = classByName.get(declaration.name)?.find((id) => id.includes(encodedPath(script.path)));
-      if (!sourceId) continue;
+      const sourceId = classId(script.path, declaration.name);
       const targetId = classByName.get(declaration.base)?.[0]
         ?? ensureExternalEntity(entities, entityIds, "class", declaration.base, undefined, observedAt);
       addRelation(relations, relationKeys, "extends", sourceId, targetId, csharp(script.path, declaration.line), observedAt, 0.9);
     }
   }
 
-  for (const file of scan.files.filter((entry) => entry.kind === "scene" || entry.kind === "resource")) {
-    if (![".tscn", ".tres"].includes(path.posix.extname(file.path))) continue;
-    let text: string;
-    try {
-      text = await fs.readFile(resourcePathToAbsolute(projectPath, file.path), "utf8");
-    } catch (error) {
-      readErrors.push({ path: file.path, message: errorMessage(error) });
+  const textResources = scan.files.map((file) => file.path).filter((file) => [".tscn", ".tres"].includes(path.posix.extname(file)));
+  for await (const { path: resourcePath, text, error } of readProjectFiles(projectPath, textResources)) {
+    if (text === undefined) {
+      readErrors.push({ path: resourcePath, message: errorMessage(error) });
       continue;
     }
-    const sourceId = assetIds.get(file.path)!;
+    const sourceId = assetIds.get(resourcePath)!;
     for (const dependency of parseGodotResourceDependencies(text)) {
       const targetId = assetIds.get(dependency.path)
         ?? ensureExternalEntity(
@@ -197,7 +222,7 @@ export async function buildKnowledgeBase(
         relationKind,
         sourceId,
         targetId,
-        resourceProvenance(file.path, dependency.line, dependency.path),
+        resourceProvenance(resourcePath, dependency.line, dependency.path),
         observedAt,
         0.99,
       );
@@ -205,8 +230,7 @@ export async function buildKnowledgeBase(
   }
 
   for (const autoload of brain.engine.autoloads) {
-    const targetId = assetIds.get(autoload.path)
-      ?? ensureExternalEntity(entities, entityIds, kindFromResourcePath(autoload.path), autoload.name, autoload.path, observedAt);
+    const targetId = assetIds.get(autoload.path) ?? autoloadIds.get(autoload.name)!;
     addRelation(
       relations,
       relationKeys,
@@ -221,6 +245,7 @@ export async function buildKnowledgeBase(
 
   entities.sort(compareEntities);
   relations.sort(compareRelations);
+  const serialized = serializeKnowledge(entities, relations);
   const errors = [...scan.coverage.errors, ...readErrors].sort((a, b) => a.path.localeCompare(b.path));
   const manifest: KnowledgeManifest = {
     schemaVersion: KNOWLEDGE_SCHEMA_VERSION,
@@ -256,11 +281,11 @@ export async function buildKnowledgeBase(
     fingerprint: {
       algorithm: "sha256",
       source: scan.coverage.sourceFingerprint,
-      content: knowledgeContentFingerprint(entities, relations),
+      content: serialized.fingerprint,
     },
     dirty: { value: false, reasons: [] },
   };
-  return { knowledgeBase: { manifest, entities, relations }, readErrors };
+  return { knowledgeBase: { manifest, entities, relations }, serialized, readErrors };
 }
 
 export function parseGodotResourceDependencies(text: string): GodotResourceDependency[] {
@@ -352,7 +377,7 @@ function gdClassEntity(script: GDScriptAnalysis, name: string, observedAt: numbe
     ...gdScriptSurfaceFacts(script, observedAt),
   ];
   return {
-    id: `class:${encodedPath(script.path)}:${encodeURIComponent(name)}`,
+    id: classId(script.path, name),
     kind: "class",
     name,
     path: script.path,
@@ -373,7 +398,7 @@ function csharpClassEntity(
   ];
   addDefinedFact(facts, "baseClass", declaration.base, provenance, observedAt, 0.85);
   return {
-    id: `class:${encodedPath(script.path)}:${encodeURIComponent(declaration.name)}`,
+    id: classId(script.path, declaration.name),
     kind: "class",
     name: declaration.name,
     path: script.path,
@@ -550,6 +575,10 @@ function kindFromResourcePath(resourcePath: string): KnowledgeEntityKind {
 
 function assetId(kind: KnowledgeEntityKind, resourcePath: string): string {
   return `${kind}:${encodedPath(resourcePath)}`;
+}
+
+function classId(resourcePath: string, name: string): string {
+  return `class:${encodedPath(resourcePath)}:${encodeURIComponent(name)}`;
 }
 
 function encodedPath(resourcePath: string): string {

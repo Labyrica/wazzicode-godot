@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { access, chmod, cp, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ok } from "@gvibe/core";
 import { buildContext } from "@gvibe/mcp-server";
 import { listSnapshots, readActions, restoreSnapshot } from "@gvibe/safety";
@@ -29,6 +29,13 @@ async function project(): Promise<string> {
   temporaryProjects.push(root);
   await mkdir(path.join(root, "scripts"), { recursive: true });
   return root;
+}
+
+async function executable(root: string, source: string): Promise<string> {
+  const file = path.join(root, "fake godot");
+  await writeFile(file, `#!/usr/bin/env node\n${source}\n`, "utf8");
+  await chmod(file, 0o755);
+  return file;
 }
 
 function sha(contents: string): string {
@@ -108,6 +115,48 @@ describe("Godot text inspection tools", () => {
         { line: 3, column: 6, match: "hit", lineText: "func hit(amount: int):" },
       ]);
     }
+    const all = await godotFindInFile.run({ path: "res://scripts/enemy.gd", pattern: "class_name|signal" }, ctx);
+    expect(all).toMatchObject({ ok: true, data: { matchCount: 2, truncated: false } });
+  });
+
+  it("searches scenes too, and accepts escapes that only Unicode mode rejects", async () => {
+    const root = await project();
+    await writeFile(path.join(root, "main.tscn"), '[node name="Main-Menu" type="Control"]\n', "utf8");
+    const ctx = buildContext({ mock: true, projectPath: root });
+
+    expect(await godotFindInFile.run({ path: "res://main.tscn", pattern: '\\"\\w+\\-Menu\\"' }, ctx)).toMatchObject({
+      ok: true,
+      data: { matches: [{ line: 1, column: 12, match: '"Main-Menu"' }] },
+    });
+    expect(await godotFindInFile.run({ path: "res://main.tscn", pattern: "(unclosed" }, ctx)).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT", message: expect.stringContaining("Invalid regular expression") },
+    });
+  });
+
+  it("shows only the part of a long line around each match", async () => {
+    const root = await project();
+    await writeFile(path.join(root, "scripts", "level.gd"), `var data := "${"0,".repeat(20_000)}HERE${",0".repeat(20_000)}"\n`, "utf8");
+    const ctx = buildContext({ mock: true, projectPath: root });
+
+    const one = await godotFindInFile.run({ path: "scripts/level.gd", pattern: "HERE.*" }, ctx);
+    if (!one.ok) throw new Error(one.error.message);
+    expect(one.data.matches[0].lineText).toMatch(/^….+0,HERE,0.+…$/);
+    expect(one.data.matches[0].match).toMatch(/^HERE,0.+…$/);
+    const many = await godotFindInFile.run({ path: "scripts/level.gd", pattern: "0" }, ctx);
+    expect(many).toMatchObject({ ok: true, data: { matchCount: 100, truncated: true } });
+    expect(JSON.stringify(many).length).toBeLessThan(60_000);
+  });
+
+  it("stops a pattern that would backtrack for hours", async () => {
+    const root = await project();
+    await writeFile(path.join(root, "scripts", "banner.gd"), `var line := "${"a".repeat(60)}!"\n`, "utf8");
+    const ctx = buildContext({ mock: true, projectPath: root });
+
+    expect(await godotFindInFile.run({ path: "scripts/banner.gd", pattern: '"(a+)+"' }, ctx)).toMatchObject({
+      ok: false,
+      error: { code: "INVALID_ARGUMENT", message: expect.stringContaining("backtracks too much") },
+    });
   });
 });
 
@@ -189,6 +238,22 @@ describe("Godot text mutation tools", () => {
     expect(await readFile(file, "utf8")).toBe(after);
     expect((await stat(file)).mode & 0o777).toBe(0o744);
     expect(await readdir(path.dirname(file))).toEqual(["player.gd"]);
+  });
+
+  it("keeps the given order of edits that start at the same position", async () => {
+    const root = await project();
+    const file = path.join(root, "scripts", "order.gd");
+    const ctx = buildContext({ mock: true, projectPath: root });
+    const replace = { startLine: 2, endLine: 2, endCol: 15, newText: "var speed := 2" };
+    const first = { startLine: 2, newText: "# first\n" };
+    const second = { startLine: 2, newText: "# second\n" };
+
+    for (const edits of [[first, second, replace], [first, replace, second], [replace, first, second]]) {
+      await writeFile(file, "extends Node\nvar speed := 1\n", "utf8");
+      expect(await godotApplyTextEdits.run({ path: "scripts/order.gd", edits }, ctx)).toMatchObject({ ok: true });
+      expect(await readFile(file, "utf8")).toBe("extends Node\n# first\n# second\nvar speed := 2\n");
+    }
+    expect(await godotApplyTextEdits.run({ path: "scripts/order.gd", edits: [replace, replace] }, ctx)).toMatchObject({ ok: false });
   });
 
   it("leaves the original intact and no temp artifact when atomic publication cannot start", async () => {
@@ -412,6 +477,10 @@ describe("Godot text mutation tools", () => {
 });
 
 describe("Godot verification", () => {
+  // Godot keeps settings, logs and caches of every project it opens in the home directory.
+  beforeEach(async () => { vi.stubEnv("HOME", await project()); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
   it("resolves relative project paths and separates import/syntax from project tests", async () => {
     const fixtureSource = path.resolve("tests/godot/fixture");
     const fixture = await project();
@@ -443,17 +512,70 @@ describe("Godot verification", () => {
       expect(envelope.warnings).toEqual(envelope.data.warnings);
       expect(envelope.meta.projectPath).toBe(path.resolve(relativeFixture));
     }
-  }, 20_000);
+  }, 90_000);
+
+  it("fails exactly the scripts that are broken, although Godot exits 0 for them", async () => {
+    const root = await project();
+    const files: Record<string, string> = {
+      "project.godot": 'config_version=5\n[application]\nconfig/name="Verify"\n[autoload]\nGameState="*res://scripts/game_state.gd"\n',
+      "scripts/game_state.gd": "extends Node\nvar score: int = 0\n",
+      "scripts/uses_autoload.gd": "extends Node\nfunc add() -> void:\n\tGameState.score += 1\n",
+      "scripts/uses_user.gd": 'extends Node\nconst User: GDScript = preload("res://scripts/uses_autoload.gd")\n',
+      "scripts/typo.gd": 'extends Node\nfunc score() -> int:\n\treturn "none"\n',
+      "scripts/syntax.gd": "extends Node\nfunc broken( -> void:\n\tpass\n",
+      // Godot itself never looks at these.
+      "ignored/.gdignore": "",
+      "ignored/broken.gd": "func broken( -> void:\n",
+      "nested/project.godot": "config_version=5\n",
+      "nested/broken.gd": "func broken( -> void:\n",
+    };
+    for (const [name, contents] of Object.entries(files)) {
+      await mkdir(path.dirname(path.join(root, name)), { recursive: true });
+      await writeFile(path.join(root, name), contents, "utf8");
+    }
+
+    const envelope = await godotVerify.run({ godotBinary: "godot" }, buildContext({ mock: true, projectPath: root }));
+
+    expect(envelope.ok).toBe(true);
+    if (envelope.ok) {
+      expect(envelope.data).toMatchObject({ verdict: "fail", import: { ok: true }, scripts: { checked: 5, failed: 2 } });
+      expect(envelope.data.scripts.failures.map((failure) => failure.path)).toEqual(["res://scripts/syntax.gd", "res://scripts/typo.gd"]);
+      expect(envelope.data.scripts.failures[1].output).toContain('Cannot return a value of type "String" as "int"');
+      expect(envelope.data.scripts.failures[1].output).toContain("res://scripts/typo.gd:3");
+      expect(await readdir(path.join(root, ".godot", "godot-vibe-os"))).toEqual([]);
+    }
+  }, 90_000);
+
+  it("names the script that brings Godot down or hangs it, and checks the ones after a crash", async () => {
+    if (process.platform === "win32") return;
+    const root = await project();
+    for (const name of ["a", "b_crash", "c", "d_hang", "e"]) await writeFile(path.join(root, "scripts", `${name}.gd`), "extends Node\n", "utf8");
+    const godotBinary = await executable(root, `
+      const args = process.argv.slice(2);
+      if (!args.includes("--import")) {
+        const source = require("node:fs").readFileSync(args[args.indexOf("--script") + 1], "utf8");
+        for (const [index, script] of JSON.parse(/SCRIPTS: Array\\[String\\] = (.*)/.exec(source)[1]).entries()) {
+          require("node:fs").writeSync(2, "@@gvibe-check check " + index + "\\n");
+          if (script.includes("crash")) process.kill(process.pid, "SIGKILL");
+          if (script.includes("hang") || script.includes("crash")) for (;;);
+        }
+      }`);
+
+    const envelope = await godotVerify.run({ godotBinary, timeoutMs: 5_000 }, buildContext({ mock: true, projectPath: root }));
+
+    expect(envelope.ok).toBe(true);
+    if (envelope.ok) {
+      expect(envelope.data).toMatchObject({ verdict: "fail", scripts: { checked: 4, failed: 2 } });
+      expect(envelope.data.scripts.failures).toEqual([
+        { path: "res://scripts/b_crash.gd", output: expect.stringContaining("SIGKILL") },
+        { path: "res://scripts/d_hang.gd", output: expect.stringContaining("5000 ms limit") },
+      ]);
+      expect(envelope.data.warnings).toEqual(["Only 4 of 5 GDScript file(s) were checked."]);
+    }
+  });
 });
 
 describe("Godot project test runner", () => {
-  async function executable(root: string, source: string): Promise<string> {
-    const file = path.join(root, "fake godot");
-    await writeFile(file, `#!/usr/bin/env node\n${source}\n`, "utf8");
-    await chmod(file, 0o755);
-    return file;
-  }
-
   async function testProject(): Promise<string> {
     const root = await project();
     await mkdir(path.join(root, "tests"), { recursive: true });
@@ -491,6 +613,14 @@ describe("Godot project test runner", () => {
     }
   });
 
+  it("tells the addon in a headless Godot not to start a second bridge", async () => {
+    if (process.platform === "win32") return;
+    const root = await testProject();
+    const binary = await executable(root, "console.log(`no bridge: ${process.env.GODOT_VIBE_OS_NO_BRIDGE}`);");
+    const envelope = await godotTestRun.run({ godotBinary: binary }, buildContext({ mock: true, projectPath: root }));
+    expect(envelope.ok && envelope.data.output).toContain("no bridge: 1");
+  });
+
   it("reports nonzero exits and bounded timeouts as observed test failures", async () => {
     if (process.platform === "win32") return;
     const failedRoot = await testProject();
@@ -513,6 +643,21 @@ describe("Godot project test runner", () => {
       expect(timedOut.warnings).toEqual([expect.stringContaining("terminated")]);
     }
   }, 10_000);
+
+  it("never calls it a pass when Godot could not load the runner, although it exits 0", async () => {
+    if (process.platform === "win32") return;
+    const root = await testProject();
+    const ctx = buildContext({ mock: true, projectPath: root });
+    const unloaded = await executable(root, `console.error('ERROR: Failed to load script "res://tests/run_tests.gd" with error "Parse error".');`);
+    const failed = await godotTestRun.run({ godotBinary: unloaded }, ctx);
+    expect(failed.ok && failed.data).toMatchObject({ verdict: "fail", exitCode: 0 });
+    expect(failed.ok && failed.warnings).toEqual(["Godot could not load res://tests/run_tests.gd, so no test ran."]);
+
+    const skipping = await executable(root, `console.error('SCRIPT ERROR: Parse Error: Expected parameter name.'); console.log("0 failed");`);
+    const passed = await godotTestRun.run({ godotBinary: skipping }, ctx);
+    expect(passed.ok && passed.data).toMatchObject({ verdict: "pass", exitCode: 0 });
+    expect(passed.ok && passed.warnings).toEqual([expect.stringContaining("printed 1 script error(s)")]);
+  });
 
   it("rejects an absent or escaped default runner before spawning", async () => {
     const root = await project();

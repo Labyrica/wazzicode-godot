@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import { once } from "node:events";
+import { promises as fs, writeFileSync } from "node:fs";
 import {
   access,
   appendFile,
@@ -15,7 +16,7 @@ import {
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectWriteLockError, withProjectWriteLock } from "@gvibe/safety";
 
 const CHILD_MODE = process.env.GVIBE_WRITE_LOCK_CHILD === "1";
@@ -69,7 +70,7 @@ if (CHILD_MODE) {
       expect(events).toEqual([`start:${first}`, `end:${first}`, `start:${second}`, `end:${second}`]);
       expect(new Set([first, second])).toEqual(new Set(["a", "b"]));
       expect((await readdir(path.join(project, ".godot-vibe"))).some((entry) => entry.startsWith("write.lock"))).toBe(false);
-    });
+    }, 60_000); // Starts two complete vitest processes.
 
     it("recovers a same-host lock whose owner process exited", async () => {
       const project = await temporaryProject();
@@ -91,6 +92,62 @@ if (CHILD_MODE) {
       }, { timeoutMs: 500, staleMs: 100, pollMs: 5 });
       expect(ran).toBe(true);
       await expect(access(lockDirectory(project))).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("leaves the lock of a waiter that recovered the dead one first", async () => {
+      const project = await temporaryProject();
+      const lock = lockDirectory(project);
+      const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+      await once(child, "exit");
+      await writeOwner(project, {
+        pid: child.pid!,
+        hostname: os.hostname(),
+        createdAt: Date.now(),
+        token: "dead-owner-token-0123456789abcdef",
+      });
+      // The other waiter's new lock appears, still without an owner, just before our claim is written.
+      const claim = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (file, ...rest) => {
+        await rm(lock, { recursive: true });
+        await mkdir(lock);
+        await writeFile(file, ...rest);
+      });
+      try {
+        await expect(withProjectWriteLock(project, async () => undefined, {
+          timeoutMs: 200,
+          staleMs: 5_000,
+          pollMs: 5,
+        })).rejects.toMatchObject<ProjectWriteLockError>({ kind: "timeout" });
+        expect(String(claim.mock.calls[0][0])).toMatch(/reclaim\.json$/);
+        await access(lock);
+      } finally {
+        claim.mockRestore();
+      }
+    });
+
+    it("leaves the lock of a waiter that recovered one without an owner first", async () => {
+      const project = await temporaryProject();
+      const lock = lockDirectory(project);
+      await mkdir(lock, { recursive: true });
+      const old = new Date(Date.now() - 60_000);
+      await utimes(lock, old, old);
+      const winner = { pid: process.pid, hostname: os.hostname(), createdAt: Date.now(), token: "winner-token-0123456789abcdef" };
+      // The other waiter's new lock appears just before our claim is written, and its owner just after.
+      const claim = vi.spyOn(fs, "writeFile").mockImplementationOnce(async (file, ...rest) => {
+        await rm(lock, { recursive: true });
+        await mkdir(lock);
+        await writeFile(file, ...rest);
+        setTimeout(() => writeFileSync(path.join(lock, "owner.json"), JSON.stringify(winner)), 1);
+      });
+      try {
+        await expect(withProjectWriteLock(project, async () => undefined, {
+          timeoutMs: 200,
+          staleMs: 5_000,
+          pollMs: 5,
+        })).rejects.toMatchObject<ProjectWriteLockError>({ kind: "timeout" });
+        expect(JSON.parse(await readFile(path.join(lock, "owner.json"), "utf8"))).toEqual(winner);
+      } finally {
+        claim.mockRestore();
+      }
     });
 
     it("recovers missing metadata only after its grace period", async () => {
@@ -116,16 +173,16 @@ if (CHILD_MODE) {
 
       await expect(withProjectWriteLock(project, async () => undefined, {
         timeoutMs: 40,
-        staleMs: 200,
+        staleMs: 5_000,
         pollMs: 5,
       })).rejects.toMatchObject<ProjectWriteLockError>({ kind: "timeout" });
       await access(lock);
 
-      const old = new Date(Date.now() - 1_000);
+      const old = new Date(Date.now() - 10_000);
       await utimes(lock, old, old);
       await withProjectWriteLock(project, async () => undefined, {
         timeoutMs: 500,
-        staleMs: 200,
+        staleMs: 5_000,
         pollMs: 5,
       });
       await expect(access(lock)).rejects.toMatchObject({ code: "ENOENT" });
@@ -157,6 +214,63 @@ if (CHILD_MODE) {
       }
     });
 
+    it("does not mistake its own stall for a silent holder", async () => {
+      const project = await temporaryProject();
+      const lock = await writeOwner(project, {
+        pid: process.pid,
+        hostname: os.hostname(),
+        createdAt: Date.now(),
+        token: "live-owner-token-0123456789",
+        operation: "live-write",
+      });
+      const waiting = withProjectWriteLock(project, async () => undefined, { timeoutMs: 80, staleMs: 100, pollMs: 5 });
+      setTimeout(() => {
+        const until = Date.now() + 200;
+        while (Date.now() < until);
+      }, 30);
+      await expect(waiting).rejects.toMatchObject<ProjectWriteLockError>({ kind: "timeout" });
+      await access(lock);
+    });
+
+    it("reclaims an owner that only looks alive once its heartbeat has stayed silent", async () => {
+      for (const holder of [
+        { pid: process.ppid, hostname: os.hostname(), operation: "recycled-pid" },
+        { pid: 1, hostname: `${os.hostname()}-before-network-change`, operation: "renamed-host" },
+      ]) {
+        const project = await temporaryProject();
+        await writeOwner(project, { ...holder, createdAt: Date.now(), token: `silent-owner-token-${holder.operation}` });
+        const started = Date.now();
+        await withProjectWriteLock(project, async () => undefined, { timeoutMs: 5_000, staleMs: 150, pollMs: 5 });
+        expect(Date.now() - started).toBeGreaterThanOrEqual(150);
+        await expect(access(lockDirectory(project))).rejects.toMatchObject({ code: "ENOENT" });
+      }
+    });
+
+    it("keeps waiting for a holder whose heartbeat continues past the stale period", async () => {
+      const project = await temporaryProject();
+      const lock = await writeOwner(project, {
+        pid: 1,
+        hostname: `${os.hostname()}-other`,
+        createdAt: Date.now(),
+        token: "beating-owner-token-0123456789",
+        operation: "slow-write",
+      });
+      const beat = setInterval(() => {
+        const now = new Date();
+        void utimes(lock, now, now).catch(() => undefined);
+      }, 20);
+      try {
+        await expect(withProjectWriteLock(project, async () => undefined, {
+          timeoutMs: 700,
+          staleMs: 200,
+          pollMs: 5,
+        })).rejects.toMatchObject<ProjectWriteLockError>({ kind: "timeout" });
+      } finally {
+        clearInterval(beat);
+      }
+      await access(lock);
+    });
+
     it("releases both filesystem and FIFO ownership after an operation fails", async () => {
       const project = await temporaryProject();
       await expect(withProjectWriteLock(project, async () => {
@@ -171,15 +285,36 @@ if (CHILD_MODE) {
       const project = await temporaryProject();
       let releaseFirst = (): void => undefined;
       const firstCanFinish = new Promise<void>((resolve) => { releaseFirst = resolve; });
-      const first = withProjectWriteLock(project, () => firstCanFinish);
+      const first = withProjectWriteLock(project, () => firstCanFinish, { operation: "slow-write" });
       await waitForFile(path.join(lockDirectory(project), "owner.json"), 1_000);
 
       await expect(withProjectWriteLock(project, async () => undefined, {
         timeoutMs: 40,
-      })).rejects.toMatchObject<ProjectWriteLockError>({ kind: "timeout" });
+      })).rejects.toMatchObject<ProjectWriteLockError>({
+        kind: "timeout",
+        holder: expect.objectContaining({ operation: "slow-write", pid: process.pid }),
+      });
       releaseFirst();
       await first;
       await expect(withProjectWriteLock(project, async () => "next")).resolves.toBe("next");
+    });
+
+    it("never runs an operation whose caller gave up while it was waiting", async () => {
+      const project = await temporaryProject();
+      let releaseFirst = (): void => undefined;
+      const released = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      const first = withProjectWriteLock(project, () => released);
+
+      const caller = new AbortController();
+      let ran = false;
+      const cancelled = withProjectWriteLock(project, async () => { ran = true; }, { signal: caller.signal });
+      const next = withProjectWriteLock(project, async () => "next");
+      caller.abort();
+      releaseFirst();
+      await first;
+      await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+      await expect(next).resolves.toBe("next");
+      expect(ran).toBe(false);
     });
 
     it("uses the canonical project identity for path aliases", async () => {
@@ -202,6 +337,80 @@ if (CHILD_MODE) {
         withProjectWriteLock(alias, operation),
       ]);
       expect(maxRunning).toBe(1);
+    });
+  });
+
+  describe("re-entrant project write lock", () => {
+    it("lets nested calls join the hold and keeps other callers out until it ends", async () => {
+      const project = await temporaryProject();
+      const events: string[] = [];
+      const step = (name: string) => withProjectWriteLock(project, async () => {
+        events.push(`${name}:start`);
+        await delay(15);
+        events.push(`${name}:end`);
+      });
+
+      const batch = withProjectWriteLock(project, async () => {
+        await step("batch-1");
+        await step("batch-2");
+      });
+      await waitForFile(path.join(lockDirectory(project), "owner.json"), 1_000);
+      await Promise.all([batch, step("other")]);
+
+      expect(events).toEqual([
+        "batch-1:start", "batch-1:end", "batch-2:start", "batch-2:end", "other:start", "other:end",
+      ]);
+      await expect(access(lockDirectory(project))).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("recognizes the held project through a path alias and at any depth", async () => {
+      if (process.platform === "win32") return;
+      const project = await temporaryProject();
+      const alias = path.join(await temporaryProject(), "project-alias");
+      await symlink(project, alias, "dir");
+
+      await expect(withProjectWriteLock(project, () =>
+        withProjectWriteLock(alias, () =>
+          withProjectWriteLock(project, async () => "inner")), { timeoutMs: 1_000 })).resolves.toBe("inner");
+    });
+
+    it("serializes nested siblings and outlasts the ones nobody awaited", async () => {
+      const project = await temporaryProject();
+      let running = 0;
+      let maxRunning = 0;
+      let finished = 0;
+      const nested = () => withProjectWriteLock(project, async () => {
+        maxRunning = Math.max(maxRunning, ++running);
+        await delay(15);
+        running--;
+        finished++;
+      });
+
+      await withProjectWriteLock(project, async () => {
+        void nested();
+        void nested();
+        await delay(1);
+      });
+      expect({ maxRunning, finished }).toEqual({ maxRunning: 1, finished: 2 });
+    });
+
+    it("makes work that escaped a finished hold queue like any other caller", async () => {
+      const project = await temporaryProject();
+      let escape = (): void => undefined;
+      const released = new Promise<void>((resolve) => { escape = resolve; });
+      let escaped: Promise<string> | undefined;
+      await withProjectWriteLock(project, async () => {
+        escaped = released.then(() => withProjectWriteLock(project, async () => "ran", { timeoutMs: 40 }));
+      });
+
+      let finish = (): void => undefined;
+      const finished = new Promise<void>((resolve) => { finish = resolve; });
+      const holder = withProjectWriteLock(project, () => finished);
+      await waitForFile(path.join(lockDirectory(project), "owner.json"), 1_000);
+      escape();
+      await expect(escaped).rejects.toMatchObject<ProjectWriteLockError>({ kind: "timeout" });
+      finish();
+      await holder;
     });
   });
 }

@@ -33,6 +33,8 @@ export interface ToolContext {
   progress?: ProgressReporter;
   /** Per-call interactive approval channel; set by createServer for elicitation-capable clients. */
   confirmWrite?: WriteConfirmer;
+  /** Aborted when the client cancels the in-flight call; set by createServer. */
+  signal?: AbortSignal;
 }
 
 export interface ToolDef<TShape extends ZodRawShape = ZodRawShape, TOutput = unknown> {
@@ -45,6 +47,8 @@ export interface ToolDef<TShape extends ZodRawShape = ZodRawShape, TOutput = unk
   write?: boolean;
   /** What kind of state a write tool touches; drives per-target safety flags. */
   writeTarget?: WriteTarget;
+  /** Needs the project to itself for the whole call without being a gated write. */
+  exclusive?: boolean | ((args: z.infer<z.ZodObject<TShape>>, ctx: ToolContext) => boolean);
   run: (
     args: z.infer<z.ZodObject<TShape>>,
     ctx: ToolContext
@@ -70,5 +74,6 @@ export interface AnyToolDef {
   requires: ToolRequirement[];
   write?: boolean;
   writeTarget?: WriteTarget;
+  exclusive?: boolean | ((args: never, ctx: ToolContext) => boolean);
   run: (args: never, ctx: ToolContext) => Promise<ToolEnvelope<unknown>>;
 }

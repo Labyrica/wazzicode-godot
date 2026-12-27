@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { BRIDGE_METHODS } from "@gvibe/core";
 import {
   MAX_INSTRUCTION_BYTES,
@@ -9,8 +9,11 @@ import {
   allTools,
   buildContext,
   composeInstructions,
+  createProgressReporter,
   createServer,
+  startMcpServer,
 } from "@gvibe/mcp-server";
+import { generateBrain, readKnowledgeOverview, withKnowledgeProjectLock } from "@gvibe/project-brain";
 import { GVibeConfigSchema, readActions, writeConfig } from "@gvibe/safety";
 
 const PROTOCOL_VERSION = "2025-06-18";
@@ -144,6 +147,54 @@ describe("MCP server instructions", () => {
   });
 });
 
+describe("server start", () => {
+  const initialize = {
+    protocolVersion: PROTOCOL_VERSION,
+    capabilities: {},
+    clientInfo: { name: "gvibe-protocol-test", version: "0.0.0" },
+  };
+
+  it("answers from the saved map while a refresh is held up, then refreshes in the background", async () => {
+    const root = await project();
+    await writeFile(path.join(root, "project.godot"), 'config_version=5\n[application]\nconfig/name="Saved"\n');
+    await mkdir(path.join(root, "actors"));
+    await writeFile(path.join(root, "actors", "player.gd"), "extends Node\n");
+    await generateBrain({ projectPath: root });
+    await writeFile(path.join(root, "actors", "enemy.gd"), "extends Node\n");
+    let release = (): void => undefined;
+    let held: Promise<void> | undefined;
+    await new Promise<void>((started) => {
+      held = withKnowledgeProjectLock(root, () => new Promise<void>((resolve) => { release = resolve; started(); }));
+    });
+
+    const client = new TestClient();
+    await startMcpServer({ mock: true, projectPath: root, transport: client.transport() as never });
+    const { result } = await client.request("initialize", initialize);
+    expect((result as { instructions: string }).instructions).toContain(
+      "PROJECT MAP (generated): Saved. Coverage complete, 1 project scripts.\nModules: actors.",
+    );
+    client.notify("notifications/initialized");
+    expect((await client.request("tools/list")).result).toBeDefined();
+
+    release();
+    await held;
+    await vi.waitFor(async () => {
+      expect((await readKnowledgeOverview(root, 8)).manifest.coverage.counts.firstPartyScripts).toBe(2);
+    }, { timeout: 15_000 });
+  });
+
+  it("starts without the map when the saved one is damaged", async () => {
+    const root = await project();
+    await mkdir(path.join(root, ".godot-vibe", "brain"), { recursive: true });
+    await writeFile(path.join(root, ".godot-vibe", "brain", "manifest.json"), '{"schemaVersion":2}');
+    await writeFile(path.join(root, ".godot-vibe", "brain", "index.md"), "");
+    const client = new TestClient();
+    await startMcpServer({ mock: true, projectPath: root, transport: client.transport() as never });
+    const { result } = await client.request("initialize", initialize);
+    expect((result as { instructions: string }).instructions).toBe(SERVER_INSTRUCTIONS);
+  });
+});
+
 describe("tools/list", () => {
   it("lists tools in a stable registry order on every call", async () => {
     const { client } = await connect({ projectPath: await project() });
@@ -202,7 +253,72 @@ describe("tools/call progress", () => {
   });
 });
 
+describe("tools/call keep-alive", () => {
+  const reporter = (sent: Array<{ progress: number; message?: string }>, signal = new AbortController().signal) =>
+    createProgressReporter({
+      _meta: { progressToken: "t" },
+      signal,
+      sendNotification: async (notification) => { sent.push(notification.params as { progress: number; message?: string }); },
+    })!;
+
+  it("repeats the last update, always with a higher value, until the call ends", async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: Array<{ progress: number; message?: string }> = [];
+      const progress = reporter(sent);
+      progress.report({ progress: 0, message: "Waiting" });
+      progress.report({ progress: 0, message: "Importing" });
+      await vi.advanceTimersByTimeAsync(31_000);
+      progress.report({ progress: 1, message: "Checking" });
+      progress.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(sent.map((update) => update.message)).toEqual(["Waiting", "Importing", "Importing", "Importing", "Checking"]);
+      expect(sent.every((update, index) => index === 0 || update.progress > sent[index - 1].progress)).toBe(true);
+      expect(sent.at(-1)?.progress).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls silent once the client has cancelled the call", async () => {
+    vi.useFakeTimers();
+    try {
+      const sent: Array<{ progress: number; message?: string }> = [];
+      const call = new AbortController();
+      const progress = reporter(sent, call.signal);
+      progress.report({ progress: 0, message: "Importing" });
+      call.abort();
+      progress.report({ progress: 1, message: "Checking" });
+      await vi.advanceTimersByTimeAsync(31_000);
+      progress.stop();
+      expect(sent.map((update) => update.message)).toEqual(["Importing"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("tools/call content", () => {
+  it("sends compact JSON with nothing in it but the answer, and marks invented data", async () => {
+    const root = await project();
+    await writeFile(path.join(root, "project.godot"), "config_version=5\n", "utf8");
+    const { client } = await connect({ projectPath: root });
+    const call = async (name: string, args = {}) => {
+      const { content } = (await client.request("tools/call", { name, arguments: args })).result as { content: Array<{ text: string }> };
+      expect(content[0].text).toBe(JSON.stringify(JSON.parse(content[0].text)));
+      return JSON.parse(content[0].text) as Record<string, unknown>;
+    };
+    expect(await call("godot_get_script_sha", { path: "project.godot" })).toMatchObject({ ok: false, error: { code: "INVALID_ARGUMENT" } });
+    expect(await call("godot_get_script_sha", { path: "missing.gd" })).toEqual({
+      ok: true,
+      data: { path: "missing.gd", exists: false, sha256: "", sizeBytes: 0, lineCount: 0 },
+    });
+    expect(Object.keys(await call("godot_get_scene_tree"))).toEqual(["ok", "data", "meta"]);
+    expect((await call("godot_get_scene_tree")).meta).toEqual({ source: "mock" });
+    expect((await call("godot_diagnose_connection")).warnings).toContain("addons/godot_vibe_os/plugin.cfg is missing.");
+  });
+
   it("interleaves one label and one image per returned frame, then the JSON envelope", async () => {
     const { ctx, client } = await connect({ projectPath: await project() });
     await ctx.bridge.call(BRIDGE_METHODS.playRun, { mode: "main" });
@@ -218,12 +334,11 @@ describe("tools/call content", () => {
     expect(result.content[0].text).toBe("Frame 1/4 — t=+0ms");
     expect(result.content[2].text).toBe("Frame 3/4 — t=+800ms");
     expect(result.content[1].mimeType).toBe("image/png");
-    const envelope = JSON.parse(result.content[4].text ?? "{}") as { data: { dedup: unknown; frames: Array<{ base64?: string }> } };
+    const envelope = JSON.parse(result.content[4].text ?? "{}") as { data: { dedup: unknown; frames: Array<{ returned: boolean; base64?: string }> } };
     expect(envelope.data.dedup).toEqual({ captured: 4, returned: 2, skippedUnchanged: 2 });
-    // The bulky base64 never appears twice: the JSON view keeps only a placeholder.
-    expect(envelope.data.frames.filter((frame) => frame.base64).map((frame) => frame.base64)).toEqual([
-      expect.stringMatching(/^<base64 image\/png, \d+ chars>$/),
-      expect.stringMatching(/^<base64 image\/png, \d+ chars>$/),
+    // The image blocks carry the bytes; the JSON view only says which frames have one.
+    expect(envelope.data.frames.map(({ returned, base64 }) => [returned, base64])).toEqual([
+      [true, undefined], [false, undefined], [true, undefined], [false, undefined],
     ]);
   });
 });

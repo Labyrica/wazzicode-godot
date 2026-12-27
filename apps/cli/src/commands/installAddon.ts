@@ -3,10 +3,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveProjectPath } from "@gvibe/safety";
 import type { CommandResult, GlobalOptions, ParsedArgs } from "../options.js";
+import { replaceFile } from "./init.js";
 
 export const ADDON_PLUGIN_PATH = "res://addons/godot_vibe_os/plugin.cfg";
 export const RUNTIME_PROBE_AUTOLOAD_NAME = "FoundryRuntimeProbe";
 export const RUNTIME_PROBE_AUTOLOAD_PATH = "res://addons/godot_vibe_os/runtime_probe.gd";
+/** The editor writes the id from runtime_probe.gd.uid when the autoload is added in its own dialog. */
+export const RUNTIME_PROBE_AUTOLOAD_UID = "uid://bb6hvxwjtmb82";
+const RUNTIME_PROBE_VALUES: unknown[] = [`*${RUNTIME_PROBE_AUTOLOAD_PATH}`, `*${RUNTIME_PROBE_AUTOLOAD_UID}`];
 
 export async function runInstallAddon(options: GlobalOptions, parsed: ParsedArgs): Promise<CommandResult> {
   let projectFile: string;
@@ -32,8 +36,10 @@ export async function runInstallAddon(options: GlobalOptions, parsed: ParsedArgs
     return { exitCode: 2, stderr: `${error instanceof Error ? error.message : String(error)}\n` };
   }
   await fs.mkdir(path.dirname(destination), { recursive: true });
-  await fs.cp(source, destination, { recursive: true, force: true });
-  if (after !== before) await fs.writeFile(projectFile, after, "utf8");
+  // `gvibe update` goes by the version in plugin.cfg, so an interrupted copy must not have written it yet.
+  await fs.cp(source, destination, { recursive: true, force: true, filter: (file) => path.basename(file) !== "plugin.cfg" });
+  await replaceFile(path.join(destination, "plugin.cfg"), await fs.readFile(path.join(source, "plugin.cfg"), "utf8"));
+  if (after !== before) await replaceFile(projectFile, after);
   const result = { source, destination, enabled: true, runtimeProbeConfigured: true, projectFileChanged: after !== before };
   return options.json ? { exitCode: 0, stdout: JSON.stringify(result, null, 2) + "\n" } : { exitCode: 0, stdout: `Installed Godot Vibe OS addon at ${destination}\nEnabled ${ADDON_PLUGIN_PATH} and ${RUNTIME_PROBE_AUTOLOAD_NAME} in project.godot\nOpen or restart the project in Godot to start the bridge.\n` };
 }
@@ -47,7 +53,7 @@ export function enableRuntimeProbeAutoload(contents: string): string {
   if (assignment) {
     let configured: unknown;
     try { configured = JSON.parse(assignment[1]); } catch { configured = null; }
-    if (configured === expected) return contents;
+    if (RUNTIME_PROBE_VALUES.includes(configured)) return contents;
     throw new Error(`${RUNTIME_PROBE_AUTOLOAD_NAME} already exists in project.godot with a different value; refusing to replace it.`);
   }
   return contents.slice(0, section.start) + `${RUNTIME_PROBE_AUTOLOAD_NAME}=${JSON.stringify(expected)}\n` + contents.slice(section.start);
@@ -59,7 +65,7 @@ export function isRuntimeProbeAutoloadConfigured(contents: string): boolean {
   const body = contents.slice(section.start, section.end);
   const assignment = new RegExp(`^[ \\t]*${RUNTIME_PROBE_AUTOLOAD_NAME}[ \\t]*=[ \\t]*(.+?)[ \\t]*(?:[;#].*)?\\r?$`, "m").exec(body);
   if (!assignment) return false;
-  try { return JSON.parse(assignment[1]) === `*${RUNTIME_PROBE_AUTOLOAD_PATH}`; } catch { return false; }
+  try { return RUNTIME_PROBE_VALUES.includes(JSON.parse(assignment[1])); } catch { return false; }
 }
 
 export function enableAddonInProjectFile(contents: string, pluginPath: string): string {

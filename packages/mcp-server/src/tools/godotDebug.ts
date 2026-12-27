@@ -19,11 +19,15 @@ const DebugRunShape = {
   observeMs: z.number().int().min(250).max(15_000).optional(),
   stopAfter: z.boolean().optional(),
   capture: z.boolean().optional(),
-  maxEvents: z.number().int().min(1).max(200).optional(),
+  maxEvents: z.number().int().min(1).max(200).optional().describe("Most distinct errors and warnings to keep (default 100)."),
   targetFps: z.number().finite().positive().max(1_000).optional(),
 };
 
 const LAUNCH_RUNTIME_HANDSHAKE_MS = 10_000;
+/** The most that one debug.snapshot returns. */
+const EVENT_PAGE_SIZE = 200;
+/** Of a long output, this many printed messages are kept from its start, and as many from its end. */
+const OUTPUT_ENDS = 20;
 const MOCK_PHASE_POLL_LIMIT = 32;
 /** play state, launch/attach, observe, capture, stop, summarize. */
 const DEBUG_RUN_PHASES = 5;
@@ -63,6 +67,8 @@ export interface DebugRunResult {
     omittedIssueGroups: number;
     issues: DebugRunIssue[];
   };
+  /** What the game printed, oldest first. */
+  output?: string[];
   performance: {
     sampleCount: number;
     fps?: MetricRange;
@@ -98,7 +104,7 @@ interface PercentileRange { p50: number; p95: number; max: number }
 
 export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
   name: "godot_debug_run",
-  description: "Runs or attaches to a Godot game, then returns one bounded evidence packet of runtime errors, warnings, performance samples, lifecycle state, and an optional game screenshot.",
+  description: "Runs or attaches to a Godot game, then returns one bounded evidence packet of runtime errors, warnings, what the game printed, performance samples, lifecycle state, and an optional game screenshot.",
   requires: ["godot_bridge"],
   write: true,
   writeTarget: "editor",
@@ -216,13 +222,16 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
           observationFailure = "Debug pagination exceeded its bounded 600-snapshot limit.";
           break;
         }
-        const eventPageLimit = eventPageSize(state, maxEvents);
-        const snapshot = await takeSnapshot(ctx, state, eventPageLimit, observeMs, false, true);
+        if (ctx.signal?.aborted) {
+          observationFailure = "The call was cancelled.";
+          break;
+        }
+        const snapshot = await takeSnapshot(ctx, state, observeMs, false, true);
         if (!snapshot.ok) {
           observationFailure = snapshot.error.message;
           break;
         }
-        const page = consumeSnapshot(state, snapshot.data, false, true, maxEvents, eventPageLimit, samplePageSize(observeMs));
+        const page = consumeSnapshot(state, snapshot.data, false, true, maxEvents, samplePageSize(observeMs));
         if (snapshot.data.runtime?.scenePath) scenePath = snapshot.data.runtime.scenePath;
         polls += 1;
         if (!snapshot.data.playing) {
@@ -230,6 +239,7 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
           break;
         }
         const mustContinue = page.moreEvents || page.moreSamples;
+        if (state.paused && !mustContinue) break;
         if (startedByTool && observationDeadline === 0) {
           handshakePolls += 1;
           if (snapshot.data.runtimeConnected && snapshot.data.runId.length > 0) {
@@ -262,20 +272,19 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
         }
       }
 
-      if (!observationFailure && capture && state.runtimeConnectedEver && state.latestPlaying) {
+      if (!observationFailure && capture && state.runtimeConnectedEver && state.latestPlaying && !state.paused) {
         reportProgress(ctx, 3, "Requesting one in-game screenshot…", DEBUG_RUN_PHASES);
         const captureDeadline = Date.now() + 2_000;
         for (let capturePoll = 0; capturePoll < 40; capturePoll += 1) {
-          const eventPageLimit = eventPageSize(state, maxEvents);
-          const snapshot = await takeSnapshot(ctx, state, eventPageLimit, observeMs, true, false);
+          const snapshot = await takeSnapshot(ctx, state, observeMs, true, false);
           if (!snapshot.ok) {
             observationFailure = snapshot.error.message;
             break;
           }
-          const page = consumeSnapshot(state, snapshot.data, false, false, maxEvents, eventPageLimit, 1);
+          const page = consumeSnapshot(state, snapshot.data, false, false, maxEvents, 1);
           if (snapshot.data.runtime?.scenePath) scenePath = snapshot.data.runtime.scenePath;
           polls += 1;
-          const captureFinished = Boolean(state.screenshot) || Boolean(state.captureError) || !snapshot.data.playing;
+          const captureFinished = Boolean(state.screenshot) || Boolean(state.captureError) || !snapshot.data.playing || state.paused;
           if (captureFinished && !page.moreEvents) break;
           const withinCaptureBudget = ctx.bridge.source === "mock" ? capturePoll < 7 : Date.now() < captureDeadline;
           if (!withinCaptureBudget) break;
@@ -289,9 +298,8 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
         reportProgress(ctx, 4, "Stopping the run this call started…", DEBUG_RUN_PHASES);
         if (!state.latestRunId) {
           try {
-            const eventPageLimit = eventPageSize(state, maxEvents);
-            const guardSnapshot = await takeSnapshot(ctx, state, eventPageLimit, observeMs, false, false);
-            if (guardSnapshot.ok) consumeSnapshot(state, guardSnapshot.data, false, false, maxEvents, eventPageLimit, 1);
+            const guardSnapshot = await takeSnapshot(ctx, state, observeMs, false, false);
+            if (guardSnapshot.ok) consumeSnapshot(state, guardSnapshot.data, false, false, maxEvents, 1);
           } catch {
             // Cleanup below remains fail-closed when the run identity cannot be established.
           }
@@ -317,13 +325,12 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
     try {
       const postStopDeadline = Date.now() + 2_000;
       for (let finalPoll = 0; finalPoll < 600; finalPoll += 1) {
-        const eventPageLimit = eventPageSize(state, maxEvents);
-        const finalSnapshot = await takeSnapshot(ctx, state, eventPageLimit, observeMs, false, false);
+        const finalSnapshot = await takeSnapshot(ctx, state, observeMs, false, false);
         if (!finalSnapshot.ok) {
           if (!observationFailure) observationFailure = finalSnapshot.error.message;
           break;
         }
-        const page = consumeSnapshot(state, finalSnapshot.data, stopRequested && (stopAccepted || stopped), false, maxEvents, eventPageLimit, 1);
+        const page = consumeSnapshot(state, finalSnapshot.data, stopRequested && (stopAccepted || stopped), false, maxEvents, 1);
         if (stopRequested && ownedRunId && finalSnapshot.data.runId === ownedRunId && finalSnapshot.data.stoppedAtMs !== null) {
           stopped = true;
           stopFailure = "";
@@ -351,6 +358,12 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
     } catch {
       // The final debug snapshot still provides a truthful last observed play state.
     }
+    if (state.paused) {
+      const causeKnown = [...state.issues.values()].some((issue) => issue.severity === "error" && issue.kind === "script");
+      addSyntheticIssue(state, "warning", "runtime", "debugger_break", causeKnown
+        ? "The script error paused the game in the debugger, which ended the observation."
+        : "The game paused in the debugger, which ended the observation, and did not say why. godot_verify names scripts that do not compile. Otherwise it was a breakpoint, or a script error that Godot's Debugger panel shows.");
+    }
     if (stopFailure && stopped) {
       stopFailure = "";
     } else if (stopFailure) {
@@ -359,7 +372,8 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
 
     reportProgress(ctx, DEBUG_RUN_PHASES, "Summarizing the debug evidence packet…", DEBUG_RUN_PHASES);
     const diagnostics = summarizeDiagnostics(state);
-    const performance = summarizePerformance(state.samples, targetFps);
+    const output = outputSummary(state);
+    const performance = summarizePerformance(state.samples, targetFps, startedByTool);
     const hasObservedIssues = diagnostics.issues.some((issue) => issue.kind !== "stop_failed") || performance.findings.length > 0;
     const missedEvidence = Math.max(state.missedEvents, state.droppedEvents) + Math.max(state.missedSamples, state.droppedSamples) + state.truncatedEvents;
     const evidenceFailure = observationFailure || stopFailure;
@@ -375,6 +389,7 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
       observeMs,
       lifecycle: { startedByTool, attachedToExisting, stopRequested, stopped, playingAfter },
       diagnostics,
+      ...(output.length ? { output } : {}),
       performance,
       runtime,
       screenshot,
@@ -387,7 +402,13 @@ export const godotDebugRun: ToolDef<typeof DebugRunShape, DebugRunResult> = {
 interface ObservationState {
   eventCursor?: number;
   sampleCursor?: number;
-  events: DebugEvent[];
+  /** Distinct errors and warnings: a repeated one only raises its count. */
+  issues: Map<string, DebugRunIssue>;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  output: Array<{ text: string; count: number }>;
+  omittedOutput: number;
   samples: DebugSample[];
   eventKeys: Set<string>;
   sampleKeys: Set<string>;
@@ -397,6 +418,8 @@ interface ObservationState {
   latestRunId: string;
   runtimeConnectedEver: boolean;
   latestPlaying: boolean;
+  /** The game is halted in the debugger: it sends nothing more and cannot draw a screenshot. */
+  paused: boolean;
   missedEvents: number;
   missedSamples: number;
   baselineDroppedEvents: number;
@@ -416,12 +439,14 @@ function createObservationState(baseline: DebugSnapshotResult, attachedToExistin
   return {
     eventCursor: baseline.eventCursor,
     sampleCursor: baseline.sampleCursor,
-    events: [], samples: [], eventKeys: new Set(), sampleKeys: new Set(), syntheticIssues: [],
+    issues: new Map(), errorCount: 0, warningCount: 0, infoCount: 0, output: [], omittedOutput: 0,
+    samples: [], eventKeys: new Set(), sampleKeys: new Set(), syntheticIssues: [],
     latestRuntime: attachedToExisting ? baseline.runtime : null,
     baselineRunId: baseline.runId,
     latestRunId: attachedToExisting ? baseline.runId : "",
     runtimeConnectedEver: attachedToExisting && baseline.runtimeConnected,
     latestPlaying: baseline.playing,
+    paused: false,
     missedEvents: 0, missedSamples: 0,
     baselineDroppedEvents: baseline.droppedEvents,
     baselineDroppedSamples: baseline.droppedSamples,
@@ -434,7 +459,6 @@ function createObservationState(baseline: DebugSnapshotResult, attachedToExistin
 async function takeSnapshot(
   ctx: ToolContext,
   state: ObservationState,
-  maxEvents: number,
   observeMs: number,
   requestCapture: boolean,
   collectPerformanceSamples: boolean,
@@ -445,7 +469,7 @@ async function takeSnapshot(
   return bridgeCall(ctx.bridge, BRIDGE_METHODS.debugSnapshot, {
     ...(state.eventCursor !== undefined ? { sinceEventCursor: state.eventCursor } : {}),
     ...(state.sampleCursor !== undefined ? { sinceSampleCursor: state.sampleCursor } : {}),
-    maxEvents,
+    maxEvents: EVENT_PAGE_SIZE,
     maxSamples,
     requestScreenshot,
     includeScreenshot: requestCapture || state.screenshotRequested,
@@ -457,8 +481,7 @@ function consumeSnapshot(
   snapshot: DebugSnapshotResult,
   afterToolStop: boolean,
   collectPerformanceSamples: boolean,
-  totalEventLimit: number,
-  eventPageLimit: number,
+  maxIssues: number,
   maxSamples: number,
 ): { moreEvents: boolean; moreSamples: boolean } {
   const previousRunId = state.latestRunId;
@@ -468,13 +491,11 @@ function consumeSnapshot(
     addSyntheticIssue(state, "warning", "runtime", "runtime_restarted", "The running game changed during the observation window.");
   }
   const runKey = snapshot.runId || "no-run";
-  const remainingEvents = Math.max(0, totalEventLimit - state.events.length);
-  const retainedEvents = snapshot.events.slice(0, remainingEvents);
-  for (const event of retainedEvents) {
+  for (const event of snapshot.events) {
     const key = `${runKey}:${event.cursor}`;
     if (!state.eventKeys.has(key)) {
       state.eventKeys.add(key);
-      state.events.push(event);
+      recordEvent(state, event, maxIssues);
     }
   }
   if (collectPerformanceSamples) {
@@ -488,29 +509,21 @@ function consumeSnapshot(
   }
   const previousEventCursor = state.eventCursor ?? 0;
   const previousSampleCursor = state.sampleCursor ?? 0;
-  const lastEventCursor = retainedEvents.at(-1)?.cursor;
+  const lastEventCursor = snapshot.events.at(-1)?.cursor;
   const lastSampleCursor = snapshot.samples.at(-1)?.cursor;
-  const eventLimitReached = state.events.length >= totalEventLimit;
-  const skippedFromCursor = lastEventCursor ?? previousEventCursor;
-  if (eventLimitReached && snapshot.eventCursor > skippedFromCursor) {
-    const gapAlreadyMissing = retainedEvents.length === 0 ? snapshot.missedEvents : 0;
-    state.truncatedEvents += Math.max(0, snapshot.eventCursor - skippedFromCursor - gapAlreadyMissing);
-  }
-  const moreEvents = !eventLimitReached && snapshot.events.length >= eventPageLimit && lastEventCursor !== undefined && lastEventCursor < snapshot.eventCursor;
+  const moreEvents = snapshot.events.length >= EVENT_PAGE_SIZE && lastEventCursor !== undefined && lastEventCursor < snapshot.eventCursor;
   const moreSamples = collectPerformanceSamples && snapshot.samples.length >= maxSamples && lastSampleCursor !== undefined && lastSampleCursor < snapshot.sampleCursor;
-  state.eventCursor = eventLimitReached ? snapshot.eventCursor : moreEvents ? lastEventCursor : snapshot.eventCursor;
+  state.eventCursor = moreEvents ? lastEventCursor : snapshot.eventCursor;
   state.sampleCursor = collectPerformanceSamples && moreSamples ? lastSampleCursor : snapshot.sampleCursor;
   state.runtimeConnectedEver ||= snapshot.runtimeConnected;
   state.latestPlaying = snapshot.playing;
+  state.paused ||= snapshot.breaked && !afterToolStop;
   state.latestRuntime = snapshot.runtime ?? state.latestRuntime;
   state.missedEvents += snapshot.missedEvents;
   if (collectPerformanceSamples) state.missedSamples += snapshot.missedSamples;
   state.droppedEvents = Math.max(state.droppedEvents, snapshot.droppedEvents - state.baselineDroppedEvents, 0);
   if (collectPerformanceSamples) {
     state.droppedSamples = Math.max(state.droppedSamples, snapshot.droppedSamples - state.baselineDroppedSamples, 0);
-  }
-  if (snapshot.breaked && !afterToolStop) {
-    addSyntheticIssue(state, "warning", "runtime", "debugger_break", "The game paused in the debugger during the observation window.");
   }
   if (
     state.screenshotRequested &&
@@ -535,6 +548,51 @@ function consumeSnapshot(
   };
 }
 
+function recordEvent(state: ObservationState, event: DebugEvent, maxIssues: number): void {
+  if (event.severity === "info") {
+    state.infoCount += 1;
+    if (event.source === "runtime") recordOutput(state, event.message);
+    return;
+  }
+  const key = [event.severity, event.source, event.kind, event.message, event.file, event.line, event.function].join("\u0000");
+  const known = state.issues.get(key);
+  if (!known && state.issues.size >= maxIssues) {
+    state.truncatedEvents += 1;
+    return;
+  }
+  if (event.severity === "error") state.errorCount += 1;
+  else state.warningCount += 1;
+  if (known) known.count += 1;
+  else state.issues.set(key, {
+    severity: event.severity,
+    source: event.source,
+    kind: event.kind,
+    message: event.message,
+    ...(event.file ? { file: event.file } : {}),
+    ...(event.line > 0 ? { line: event.line } : {}),
+    ...(event.function ? { function: event.function } : {}),
+    count: 1,
+  });
+}
+
+function recordOutput(state: ObservationState, message: string): void {
+  const text = compact(message.trimEnd(), 300);
+  if (!text) return;
+  const last = state.output.at(-1);
+  if (last?.text === text) {
+    last.count += 1;
+    return;
+  }
+  state.output.push({ text, count: 1 });
+  if (state.output.length > OUTPUT_ENDS * 2) state.omittedOutput += state.output.splice(OUTPUT_ENDS, 1)[0].count;
+}
+
+function outputSummary(state: ObservationState): string[] {
+  const lines = state.output.map(({ text, count }) => count > 1 ? `${text} (x${count})` : text);
+  if (state.omittedOutput > 0) lines.splice(OUTPUT_ENDS, 0, `(${state.omittedOutput} more)`);
+  return lines;
+}
+
 function addSyntheticIssue(
   state: ObservationState,
   severity: "error" | "warning",
@@ -548,34 +606,12 @@ function addSyntheticIssue(
 
 function summarizeDiagnostics(state: ObservationState): DebugRunResult["diagnostics"] {
   const MAX_ISSUE_GROUPS = 40;
-  const grouped = new Map<string, DebugRunIssue>();
-  let errorCount = 0;
-  let warningCount = 0;
-  let infoCount = 0;
-  for (const event of state.events) {
-    if (event.severity === "error") errorCount += 1;
-    else if (event.severity === "warning") warningCount += 1;
-    else infoCount += 1;
-    if (event.severity === "info") continue;
-    const key = [event.severity, event.source, event.kind, event.message, event.file, event.line, event.function].join("\u0000");
-    const current = grouped.get(key);
-    if (current) current.count += 1;
-    else grouped.set(key, {
-      severity: event.severity,
-      source: event.source,
-      kind: event.kind,
-      message: event.message,
-      ...(event.file ? { file: event.file } : {}),
-      ...(event.line > 0 ? { line: event.line } : {}),
-      ...(event.function ? { function: event.function } : {}),
-      count: 1,
-    });
-  }
+  const grouped = new Map(state.issues);
+  let { errorCount, warningCount } = state;
   for (const issue of state.syntheticIssues) {
     const key = [issue.severity, issue.source, issue.kind, issue.message, issue.file ?? "", issue.line ?? 0, issue.function ?? ""].join("\u0000");
     const current = grouped.get(key);
-    if (current) current.count += issue.count;
-    else grouped.set(key, { ...issue });
+    grouped.set(key, current ? { ...current, count: current.count + issue.count } : { ...issue });
     if (issue.severity === "error") errorCount += issue.count;
     else warningCount += issue.count;
   }
@@ -588,14 +624,14 @@ function summarizeDiagnostics(state: ObservationState): DebugRunResult["diagnost
   const issues = allIssues.slice(0, MAX_ISSUE_GROUPS).map((issue) => ({
     ...issue,
     kind: compact(issue.kind, 100),
-    message: compact(issue.message, 600),
+    message: compact(issue.message.trimEnd(), 600),
     ...(issue.file ? { file: compact(issue.file, 400) } : {}),
     ...(issue.function ? { function: compact(issue.function, 200) } : {}),
   }));
   return {
     errorCount,
     warningCount,
-    infoCount,
+    infoCount: state.infoCount,
     droppedEvents: state.droppedEvents,
     droppedSamples: state.droppedSamples,
     missedEvents: state.missedEvents,
@@ -606,11 +642,15 @@ function summarizeDiagnostics(state: ObservationState): DebugRunResult["diagnost
   };
 }
 
-function summarizePerformance(samples: DebugSample[], targetFps: number): DebugRunResult["performance"] {
+function summarizePerformance(samples: DebugSample[], targetFps: number, sinceFirstFrame: boolean): DebugRunResult["performance"] {
   const values = <K extends keyof DebugSample>(key: K): number[] => samples
     .map((sample) => sample[key])
     .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
-  const stableTimingSamples = samples.filter((sample) => sample.timestampMs >= 2_000);
+  // Once per second of runtime Godot updates its frame rate and longest frame time. The values that
+  // include the first frame of the game are held until the end of the second after it.
+  const firstFrameMs = sinceFirstFrame ? samples[0]?.timestampMs ?? 0 : 0;
+  const stableFromMs = (Math.floor(firstFrameMs / 1_000) + 2) * 1_000;
+  const stableTimingSamples = samples.filter((sample) => sample.timestampMs >= stableFromMs);
   const stableTimingValues = <K extends "processMs" | "physicsMs">(key: K): number[] => stableTimingSamples
     .map((sample) => sample[key])
     .filter((value): value is number => typeof value === "number" && Number.isFinite(value));
@@ -663,7 +703,6 @@ function percentile(values: number[], quantile: number): number {
 
 function round(value: number): number { return Math.round(value * 100) / 100; }
 function samplePageSize(observeMs: number): number { return Math.min(120, Math.max(16, Math.ceil(observeMs / 50) + 16)); }
-function eventPageSize(state: ObservationState, totalLimit: number): number { return Math.max(1, totalLimit - state.events.length); }
 function compact(value: string, maxLength: number): string { return value.length <= maxLength ? value : `${value.slice(0, maxLength - 1)}…`; }
 
 function runtimeSummary(state: ObservationState): DebugRunResult["runtime"] {
@@ -681,6 +720,7 @@ function runtimeSummary(state: ObservationState): DebugRunResult["runtime"] {
 function screenshotSummary(capture: boolean, state: ObservationState): DebugRunResult["screenshot"] {
   if (state.screenshot) return { available: true, width: state.screenshot.width, height: state.screenshot.height, bytes: state.screenshot.bytes };
   if (!capture) return { available: false };
+  if (state.paused) return { available: false, captureError: "The game is paused in the debugger and cannot draw a screenshot." };
   if (state.captureError) return { available: false, captureError: state.captureError };
   if (state.capturePending) return { available: false, captureError: "Game screenshot capture was still pending when the observation ended." };
   return { available: false, captureError: "No screenshot was returned for this debug run." };

@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { CAPTURE_FRAME_LIMITS, type DebugCaptureFramesResult, type DebugFrame, type ToolEnvelope } from "@gvibe/core";
+import { CAPTURE_FRAME_LIMITS, type DebugCaptureFramesResult, type DebugFrame, type DebugSnapshotResult, type ToolEnvelope } from "@gvibe/core";
 import { resolveProjectPath } from "@gvibe/safety";
 import type { ToolContext, ToolDef } from "../registry.js";
 import { reportProgress } from "../progress.js";
@@ -15,6 +15,7 @@ const POLL_GRACE_MS = 10_000;
 const MAX_POLLS = 512;
 /** A capture cost past one 60fps frame is a hitch a player would feel. */
 const HITCH_BUDGET_MS = 16.7;
+const PAUSED_MESSAGE = "The game is paused in the debugger and draws no frames.";
 
 const CaptureFramesShape = {
   frames: z.number().int().min(LIMITS.frames.min).max(LIMITS.frames.max).optional(),
@@ -71,7 +72,7 @@ export const godotCaptureFrames: ToolDef<typeof CaptureFramesShape, CaptureFrame
     };
 
     reportProgress(ctx, 0, `Requesting ${requested.frames} frames from the running game…`, requested.frames);
-    const first = await bridgeCall<DebugCaptureFramesResult>(ctx.bridge, BRIDGE_METHODS.debugCaptureFrames, {
+    const requestFrames = () => bridgeCall<DebugCaptureFramesResult>(ctx.bridge, BRIDGE_METHODS.debugCaptureFrames, {
       frames: requested.frames,
       intervalMs: requested.intervalMs,
       width: requested.width,
@@ -79,6 +80,15 @@ export const godotCaptureFrames: ToolDef<typeof CaptureFramesShape, CaptureFrame
       quality: requested.quality,
       maxFrames: LIMITS.page.default,
     }, "full");
+    let first = await requestFrames();
+    const connectDeadline = Date.now() + POLL_GRACE_MS;
+    while (first.ok && first.data.state === "not_running" && Date.now() < connectDeadline) {
+      const game = await gameState(ctx);
+      if (game === "paused") return err("CAPTURE_UNAVAILABLE", PAUSED_MESSAGE, { source: ctx.bridge.source, durationMs: Date.now() - started });
+      if (game === "stopped") break;
+      await delay(100);
+      first = await requestFrames();
+    }
     if (!first.ok) return first;
 
     const refusal = captureRefusal(first.data, ctx);
@@ -114,6 +124,10 @@ export const godotCaptureFrames: ToolDef<typeof CaptureFramesShape, CaptureFrame
       captureError = page.data.error;
       collected.push(...page.data.frames);
       reportCollected();
+      if (state === "pending" && page.data.frames.length === 0 && await gameState(ctx) === "paused") {
+        state = "error";
+        captureError = PAUSED_MESSAGE;
+      }
       if (state === "error") break;
     }
     if (state === "error" && collected.length === 0) {
@@ -153,6 +167,13 @@ export const godotCaptureFrames: ToolDef<typeof CaptureFramesShape, CaptureFrame
     return ok(result, { source: ctx.bridge.source, durationMs: Date.now() - started, projectPath: ctx.projectPath }, warnings);
   },
 };
+
+/** A game that was just started counts as playing before its runtime probe can answer. */
+async function gameState(ctx: ToolContext): Promise<"stopped" | "playing" | "paused"> {
+  const game = await bridgeCall<DebugSnapshotResult>(ctx.bridge, BRIDGE_METHODS.debugSnapshot, { maxEvents: 1, maxSamples: 1 }, "full");
+  if (!game.ok || !game.data.playing) return "stopped";
+  return game.data.breaked ? "paused" : "playing";
+}
 
 function captureRefusal(data: DebugCaptureFramesResult, ctx: ToolContext) {
   if (data.state === "not_running") {

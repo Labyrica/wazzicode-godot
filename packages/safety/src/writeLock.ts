@@ -1,20 +1,33 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { promises as fs } from "node:fs";
+import { promises as fs, realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { resolveProjectPath } from "./projectPath.js";
 
 const projectTails = new Map<string, Promise<void>>();
 
-export const PROJECT_WRITE_LOCK_TIMEOUT_MS = 150_000;
+interface ProjectWriteHold {
+  active: boolean;
+  /** Settles once every nested call started under this hold has finished. */
+  nested: Promise<void>;
+}
+/** The projects the current async call chain already holds, by canonical path. */
+const heldProjects = new AsyncLocalStorage<ReadonlyMap<string, ProjectWriteHold>>();
+
+/** Outlasts the longest exclusive tool call: godot_verify runs two processes of up to 300 s each. */
+export const PROJECT_WRITE_LOCK_TIMEOUT_MS = 11 * 60_000;
 export const PROJECT_WRITE_LOCK_STALE_MS = 30_000;
 const PROJECT_WRITE_LOCK_POLL_MS = 40;
+const WRITE_LOCK = "write.lock";
 
 export interface ProjectWriteLockOptions {
   timeoutMs?: number;
   staleMs?: number;
   pollMs?: number;
   operation?: string;
+  /** Once aborted, a call that is still waiting never runs its operation. */
+  signal?: AbortSignal;
 }
 
 export interface ProjectWriteLockHolder {
@@ -26,6 +39,13 @@ export interface ProjectWriteLockHolder {
 
 interface ProjectWriteLockOwner extends ProjectWriteLockHolder {
   token: string;
+}
+
+/** What one waiter has seen of the holder's heartbeat, which is the lock directory's mtime. */
+interface ObservedHeartbeat {
+  mtimeMs: number;
+  checkedAt: number;
+  silentMs: number;
 }
 
 export class ProjectWriteLockError extends Error {
@@ -45,6 +65,13 @@ export class ProjectWriteLockError extends Error {
   }
 }
 
+/**
+ * Runs `operation` while no other caller, in this process or another, holds the same project.
+ *
+ * Re-entrant: a call made from inside `operation` joins the hold instead of deadlocking on it, so a
+ * batch can hold the project across writes that lock on their own. Nested calls still run one at a
+ * time, the hold outlasts all of them, and work that escapes `operation` queues like any other caller.
+ */
 export async function withProjectWriteLock<T>(
   projectPath: string,
   operation: () => Promise<T>,
@@ -55,9 +82,20 @@ export async function withProjectWriteLock<T>(
   const resolved = path.resolve(projectPath);
   let key: string;
   try {
-    key = await fs.realpath(resolved);
+    // Synchronous, so a call takes its place in the queue, or joins a hold, the moment it is made.
+    key = realpathSync.native(resolved);
   } catch {
     key = resolved;
+  }
+
+  const outer = heldProjects.getStore()?.get(key);
+  if (outer?.active) {
+    const run = outer.nested.then(() => {
+      options.signal?.throwIfAborted();
+      return runHolding(key, operation);
+    });
+    outer.nested = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   const previous = projectTails.get(key) ?? Promise.resolve();
@@ -70,16 +108,12 @@ export async function withProjectWriteLock<T>(
 
   let releaseFilesystem: (() => Promise<void>) | undefined;
   try {
-    await waitForQueue(previous.catch(() => undefined), timeoutMs);
+    const reached = await waitForQueue(previous.catch(() => undefined), timeoutMs);
     const remaining = deadline - Date.now();
-    if (remaining <= 0) {
-      throw new ProjectWriteLockError(
-        "timeout",
-        "Timed out waiting for another write in this Godot Vibe process to finish.",
-      );
-    }
-    releaseFilesystem = await acquireFilesystemLock(key, { ...options, timeoutMs: remaining });
-    return await operation();
+    if (!reached || remaining <= 0) throw await timedOut(key, WRITE_LOCK);
+    releaseFilesystem = await acquireFilesystemLock(key, WRITE_LOCK, { ...options, timeoutMs: remaining });
+    options.signal?.throwIfAborted();
+    return await runHolding(key, operation);
   } finally {
     try {
       try {
@@ -99,8 +133,38 @@ export async function withProjectWriteLock<T>(
   }
 }
 
-async function acquireFilesystemLock(
+async function runHolding<T>(key: string, operation: () => Promise<T>): Promise<T> {
+  const hold: ProjectWriteHold = { active: true, nested: Promise.resolve() };
+  try {
+    return await heldProjects.run(new Map(heldProjects.getStore()).set(key, hold), operation);
+  } finally {
+    hold.active = false;
+    await hold.nested;
+  }
+}
+
+async function lockPaths(projectPath: string, name: string): Promise<{ lockPath: string; ownerPath: string }> {
+  const [lock, owner] = await Promise.all([
+    resolveProjectPath(projectPath, `.godot-vibe/${name}`),
+    resolveProjectPath(projectPath, `.godot-vibe/${name}/owner.json`),
+  ]);
+  return { lockPath: lock.absolute, ownerPath: owner.absolute };
+}
+
+async function timedOut(projectPath: string, name: string): Promise<ProjectWriteLockError> {
+  const owner = await lockPaths(projectPath, name).then(({ ownerPath }) => readOwner(ownerPath), () => null);
+  const holder = publicHolder(owner);
+  return new ProjectWriteLockError(
+    "timeout",
+    `Timed out waiting for ${holder?.operation ? `'${holder.operation}'` : "another operation"} to finish with this project.`,
+    holder,
+  );
+}
+
+/** Takes the lock directory `.godot-vibe/<name>` for this process. Resolves to the function that releases it. */
+export async function acquireFilesystemLock(
   projectPath: string,
+  name: string,
   options: ProjectWriteLockOptions,
 ): Promise<() => Promise<void>> {
   const timeoutMs = boundedDuration(options.timeoutMs, PROJECT_WRITE_LOCK_TIMEOUT_MS, 1, 15 * 60_000, "timeoutMs");
@@ -109,18 +173,16 @@ async function acquireFilesystemLock(
   let lockPath: string;
   let ownerPath: string;
   try {
-    [lockPath, ownerPath] = await Promise.all([
-      resolveProjectPath(projectPath, ".godot-vibe/write.lock").then(({ absolute }) => absolute),
-      resolveProjectPath(projectPath, ".godot-vibe/write.lock/owner.json").then(({ absolute }) => absolute),
-    ]);
+    ({ lockPath, ownerPath } = await lockPaths(projectPath, name));
     await fs.mkdir(path.dirname(lockPath), { recursive: true });
   } catch (error) {
-    throw unavailable(projectPath, error);
+    throw unavailable(projectPath, name, error);
   }
 
   const deadline = Date.now() + timeoutMs;
   const localHostname = os.hostname();
   const token = randomUUID();
+  const heartbeat: ObservedHeartbeat = { mtimeMs: Number.NaN, checkedAt: 0, silentMs: 0 };
   for (;;) {
     const owner: ProjectWriteLockOwner = {
       pid: process.pid,
@@ -138,44 +200,40 @@ async function acquireFilesystemLock(
         throw error;
       }
       const heartbeatMs = Math.max(50, Math.min(2_000, Math.floor(staleMs / 3)));
-      const heartbeat = setInterval(() => {
+      const beat = setInterval(() => {
         const now = new Date();
         void fs.utimes(lockPath, now, now).catch(() => undefined);
       }, heartbeatMs);
-      heartbeat.unref();
+      beat.unref();
       return async () => {
-        clearInterval(heartbeat);
+        clearInterval(beat);
         const currentOwner = await readOwner(ownerPath);
         if (currentOwner?.token !== token) return;
         const releasedPath = `${lockPath}.released.${token}`;
-        try {
-          await fs.rename(lockPath, releasedPath);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-          throw error;
+        for (let attempt = 1; ; attempt++) {
+          try {
+            await fs.rename(lockPath, releasedPath);
+            break;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+            // Windows refuses the rename for the moment in which a waiter has owner.json open.
+            if (attempt === 10) throw error;
+            await delay(20);
+          }
         }
         await removeLockDirectory(releasedPath).catch(() => undefined);
       };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw unavailable(projectPath, error);
+        throw unavailable(projectPath, name, error);
       }
       try {
-        if (await recoverStaleLock(lockPath, ownerPath, staleMs, localHostname)) continue;
+        if (await recoverStaleLock(lockPath, ownerPath, staleMs, pollMs, localHostname, heartbeat)) continue;
       } catch (recoveryError) {
-        throw unavailable(projectPath, recoveryError);
+        throw unavailable(projectPath, name, recoveryError);
       }
       const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        const holder = publicHolder(await readOwner(ownerPath));
-        throw new ProjectWriteLockError(
-          "timeout",
-          holder?.operation
-            ? `Timed out waiting for '${holder.operation}' to finish writing this project.`
-            : "Timed out waiting for another Godot Vibe process to finish writing this project.",
-          holder,
-        );
-      }
+      if (remaining <= 0) throw await timedOut(projectPath, name);
       await delay(Math.min(pollMs, remaining));
     }
   }
@@ -185,7 +243,9 @@ async function recoverStaleLock(
   lockPath: string,
   ownerPath: string,
   staleMs: number,
+  pollMs: number,
   localHostname: string,
+  heartbeat: ObservedHeartbeat,
 ): Promise<boolean> {
   let stat: import("node:fs").Stats;
   try {
@@ -194,17 +254,32 @@ async function recoverStaleLock(
     return (error as NodeJS.ErrnoException).code === "ENOENT";
   }
 
+  const now = performance.now();
+  // A longer gap means that this process slept or was starved, which says nothing about the holder.
+  heartbeat.silentMs = stat.mtimeMs === heartbeat.mtimeMs
+    ? heartbeat.silentMs + Math.min(now - heartbeat.checkedAt, 2 * pollMs)
+    : 0;
+  heartbeat.mtimeMs = stat.mtimeMs;
+  heartbeat.checkedAt = now;
+
   const owner = await readOwner(ownerPath);
   if (owner) {
-    if (owner.hostname !== localHostname || processIsAlive(owner.pid)) return false;
+    // A pid can be recycled and a laptop's hostname changes with its network, so an owner that
+    // looks alive or foreign still has to keep its heartbeat going.
+    const exited = owner.hostname === localHostname && !processIsAlive(owner.pid);
+    if (!exited && heartbeat.silentMs <= staleMs) return false;
   } else if (Date.now() - stat.mtimeMs <= staleMs) {
     return false;
   }
 
   const claim = await acquireReclaimClaim(lockPath, staleMs, localHostname);
   if (!claim) return false;
+  // Without an owner to compare, a lock that another waiter has just created looks like the
+  // abandoned one until its owner is written, which follows at once.
+  if (!owner) await delay(5 * pollMs);
   const currentOwner = await readOwner(ownerPath);
-  if (currentOwner && (currentOwner.hostname !== localHostname || processIsAlive(currentOwner.pid))) {
+  // No owner counts as a change too: another waiter has just put its own lock in the dead one's place.
+  if (currentOwner?.token !== owner?.token) {
     await releaseOwnedFile(path.join(lockPath, "reclaim.json"), claim.token);
     return false;
   }
@@ -232,7 +307,7 @@ async function acquireReclaimClaim(
       hostname: localHostname,
       createdAt: Date.now(),
       token: randomUUID(),
-      operation: "write-lock-recovery",
+      operation: "lock-recovery",
     };
     try {
       await writeOwner(claimPath, claim);
@@ -283,14 +358,12 @@ async function releaseOwnedFile(file: string, token: string): Promise<void> {
   await fs.rm(released, { force: true, maxRetries: 3, retryDelay: 50 });
 }
 
+/**
+ * Not fsynced: the lock only coordinates live processes, which share the page cache. After a power
+ * loss the owner is gone whether or not its file survived, and both cases are recovered above.
+ */
 async function writeOwner(ownerPath: string, owner: ProjectWriteLockOwner): Promise<void> {
-  const handle = await fs.open(ownerPath, "wx", 0o600);
-  try {
-    await handle.writeFile(`${JSON.stringify(owner)}\n`, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
+  await fs.writeFile(ownerPath, `${JSON.stringify(owner)}\n`, { flag: "wx", mode: 0o600 });
 }
 
 async function readOwner(ownerPath: string): Promise<ProjectWriteLockOwner | null> {
@@ -340,12 +413,12 @@ function publicHolder(owner: ProjectWriteLockOwner | null): ProjectWriteLockHold
   };
 }
 
-function unavailable(projectPath: string, cause: unknown): ProjectWriteLockError {
+function unavailable(projectPath: string, name: string, cause: unknown): ProjectWriteLockError {
   if (cause instanceof ProjectWriteLockError) return cause;
   const message = cause instanceof Error ? cause.message : String(cause);
   return new ProjectWriteLockError(
     "unavailable",
-    `Could not acquire the project write lock for '${projectPath}': ${message}`,
+    `Could not acquire ${name} for '${projectPath}': ${message}`,
     undefined,
     cause,
   );
@@ -373,23 +446,13 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function waitForQueue(previous: Promise<void>, timeoutMs: number): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => {
-      reject(new ProjectWriteLockError(
-        "timeout",
-        "Timed out waiting for another write in this Godot Vibe process to finish.",
-      ));
-    }, timeoutMs);
-    previous.then(
-      () => {
-        clearTimeout(timeout);
-        resolve();
-      },
-      (error) => {
-        clearTimeout(timeout);
-        reject(error);
-      },
-    );
+/** False when the time ran out before every earlier call in this process had finished. */
+function waitForQueue(previous: Promise<void>, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timeout = setTimeout(() => resolve(false), timeoutMs);
+    void previous.then(() => {
+      clearTimeout(timeout);
+      resolve(true);
+    });
   });
 }
