@@ -331,7 +331,7 @@ export const DebugFrameSchema = z.object({
   width: z.number().int().positive(),
   height: z.number().int().positive(),
   bytes: z.number().int().positive(),
-  /** 8x8 grayscale average hash, 64 bits as 16 lowercase hex characters. */
+  /** Frames that look the same share this value: 16 lowercase hex characters. */
   hash: z.string().regex(/^[0-9a-f]{16}$/),
 });
 export type DebugFrame = z.infer<typeof DebugFrameSchema>;

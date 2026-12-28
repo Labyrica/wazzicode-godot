@@ -1,6 +1,7 @@
 extends SceneTree
 
 const DebuggerBridge = preload("res://addons/godot_vibe_os/debugger_bridge.gd")
+const RuntimeProbe = preload("res://addons/godot_vibe_os/runtime_probe.gd")
 
 
 func _initialize() -> void:
@@ -31,7 +32,23 @@ func _initialize() -> void:
 			if reports != order.count("stop"):
 				_fail("'%s' must report each stop once, not %d errors." % [order, reports])
 				return
+	for format: Image.Format in [Image.FORMAT_RGBA8, Image.FORMAT_RGBAH]:
+		var before := _picture(100, Color.BLUE, format)
+		if RuntimeProbe._differs(_picture(100, Color.BLUE.lerp(Color.WHITE, 0.01), format), before):
+			_fail("The noise between two renders of a still scene must not count as a change.")
+			return
+		if not RuntimeProbe._differs(_picture(108, Color.BLUE, format), before):
+			_fail("A moving object of 8 pixels must count as a change.")
+			return
 	quit(0)
+
+
+func _picture(x: int, background: Color, format: Image.Format) -> Image:
+	var image := Image.create_empty(480, 270, false, format)
+	image.fill(background)
+	image.fill_rect(Rect2i(x, 100, 8, 8), Color.RED)
+	RuntimeProbe._reduce(image)
+	return image
 
 
 func _script_errors(steps: PackedStringArray, message: String) -> int:

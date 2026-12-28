@@ -542,7 +542,7 @@ try {
     assert.deepEqual(collectedFrames.map((frame) => frame.index), collectedFrames.map((_, index) => index + 1));
     let previousOffset = -1;
     for (const frame of collectedFrames) {
-      assert.match(frame.hash, /^[0-9a-f]{16}$/, "each frame must carry an average hash for dedup");
+      assert.match(frame.hash, /^[0-9a-f]{16}$/, "each frame must carry a hash, so that repeats can be left out");
       assert.equal(frame.mimeType, "image/jpeg");
       assert.ok(frame.width > 0 && frame.width <= 240, `frame width ${frame.width} must respect the request`);
       assert.ok(frame.height > 0);

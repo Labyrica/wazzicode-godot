@@ -153,7 +153,7 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
 }
 
 /**
- * Mock frames alternate between two fully-opposed average hashes every two frames, so the
+ * Mock frames alternate between two pictures every two frames, so the
  * "changed" dedup policy has a deterministic sequence to reduce.
  */
 function runtimeFrame(index: number, requested: MockFrameRequest) {

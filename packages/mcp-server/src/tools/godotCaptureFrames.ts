@@ -9,8 +9,6 @@ import { BRIDGE_METHODS, bridgeCall, err, ok } from "./_helpers.js";
 
 const LIMITS = CAPTURE_FRAME_LIMITS;
 const CAPTURE_DIRECTORY = ".godot/godot-vibe-os/captures";
-/** Hamming distance over the 64-bit average hash above which two frames read as different. */
-const CHANGE_THRESHOLD = 5;
 const POLL_GRACE_MS = 10_000;
 const MAX_POLLS = 512;
 /** A capture cost past one 60fps frame is a hitch a player would feel. */
@@ -188,9 +186,7 @@ function captureRefusal(data: DebugCaptureFramesResult, ctx: ToolContext) {
 function summarizeFrames(frames: DebugFrame[], returnImages: "all" | "changed" | "none"): CaptureFrameSummary[] {
   let lastReturnedHash = "";
   return frames.map((frame, position) => {
-    const returned = returnImages === "none"
-      ? false
-      : returnImages === "all" || lastReturnedHash.length === 0 || hammingDistance(frame.hash, lastReturnedHash) > CHANGE_THRESHOLD;
+    const returned = returnImages === "all" || (returnImages === "changed" && frame.hash !== lastReturnedHash);
     if (returned) lastReturnedHash = frame.hash;
     return {
       index: frame.index,
@@ -234,19 +230,6 @@ async function saveFrames(
     }
   }
   return { paths, warnings };
-}
-
-function hammingDistance(a: string, b: string): number {
-  if (a.length !== b.length) return Number.MAX_SAFE_INTEGER;
-  let distance = 0;
-  for (let index = 0; index < a.length; index += 1) {
-    let difference = parseInt(a[index], 16) ^ parseInt(b[index], 16);
-    while (difference > 0) {
-      distance += difference & 1;
-      difference >>= 1;
-    }
-  }
-  return distance;
 }
 
 function average(values: number[]): number | null {

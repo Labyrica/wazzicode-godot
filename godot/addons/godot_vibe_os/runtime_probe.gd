@@ -13,7 +13,8 @@ const MAX_SEQUENCE_FRAMES := 16
 const MIN_SEQUENCE_INTERVAL_MS := 100
 const MAX_SEQUENCE_INTERVAL_MS := 2000
 const MIN_SEQUENCE_WIDTH := 160
-const HASH_SIZE := 8
+const COMPARE_WIDTH := 320
+const VISIBLE_DIFFERENCE := 16.0
 
 var _logger: Logger
 var _logger_registered := false
@@ -197,6 +198,9 @@ func _capture_frame_sequence(request_id: String, frames: int, interval_ms: int, 
 	var sequence_started := 0
 	var previous_captured_at := 0
 	var previous_attempt_at := 0
+	# Frames that look the same share a hash, so that the caller can leave out the repeats.
+	var distinct: Image
+	var frame_hash := ""
 	for _attempt in range(frames):
 		if not EngineDebugger.is_active() or not is_inside_tree():
 			_sequence_in_progress = false
@@ -222,7 +226,10 @@ func _capture_frame_sequence(request_id: String, frames: int, interval_ms: int, 
 		var encoded := image.save_png_to_buffer() if format == "png" else image.save_jpg_to_buffer(float(quality) / 100.0)
 		var encoded_width := image.get_width()
 		var encoded_height := image.get_height()
-		var frame_hash := _average_hash(image)
+		_reduce(image)
+		if distinct == null or _differs(image, distinct):
+			distinct = image
+			frame_hash = encoded.hex_encode().md5_text().left(16)
 		var capture_cost_ms := float(Time.get_ticks_usec() - capture_started_usec) / 1000.0
 		if encoded.is_empty() or encoded.size() > MAX_CAPTURE_BYTES:
 			dropped += 1
@@ -259,27 +266,17 @@ func _send_frames_error(request_id: String, message: String) -> void:
 		EngineDebugger.send_message("%s:frames_error" % MESSAGE_PREFIX, [request_id, message])
 
 
-## 8x8 grayscale average hash as 16 hex characters. Destructive: the caller must already
-## hold the encoded bytes for this image.
-func _average_hash(image: Image) -> String:
-	image.resize(HASH_SIZE, HASH_SIZE, Image.INTERPOLATE_BILINEAR)
-	image.convert(Image.FORMAT_L8)
-	var pixels := image.get_data()
-	if pixels.size() < HASH_SIZE * HASH_SIZE:
-		return "0000000000000000"
-	var total := 0
-	for offset in range(HASH_SIZE * HASH_SIZE):
-		total += int(pixels[offset])
-	@warning_ignore("integer_division")
-	var average := total / (HASH_SIZE * HASH_SIZE)
-	var hex := ""
-	var nibble := 0
-	for offset in range(HASH_SIZE * HASH_SIZE):
-		nibble = (nibble << 1) | (1 if int(pixels[offset]) > average else 0)
-		if offset % 4 == 3:
-			hex += "%x" % nibble
-			nibble = 0
-	return hex
+## Small enough to compare in well under a millisecond, and averaged, which evens out the noise
+## between two renders of a still scene. Destructive: the caller must already have encoded the image.
+static func _reduce(image: Image) -> void:
+	image.convert(Image.FORMAT_RGB8)
+	while image.get_width() > COMPARE_WIDTH:
+		image.shrink_x2()
+
+
+## Whether something visible moved between two reduced frames, however small it is.
+static func _differs(image: Image, other: Image) -> bool:
+	return image.get_size() != other.get_size() or float(image.compute_image_metrics(other, false)["max"]) > VISIBLE_DIFFERENCE
 
 
 func _process_time_ms() -> float:
