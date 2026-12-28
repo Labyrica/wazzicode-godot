@@ -552,6 +552,25 @@ describe("transport recovery", () => {
     }
   });
 
+  it("returns when Godot goes away in the middle of an answer", async () => {
+    const { port } = await listen((_request, response) => {
+      response.writeHead(200, { "content-length": 500 });
+      response.write('{"id":', () => response.destroy());
+    });
+    const project = await temporaryProject();
+    await writeDiscovery(project, port);
+    const client = createHttpBridgeClient({ projectPath: project });
+    const codeOf = async (method: BridgeMethod) => {
+      const response = await client.call(method);
+      return response.ok ? "ok" : response.error.code;
+    };
+
+    // The save has been done, so it must not look like a call that is worth repeating.
+    expect(await codeOf("scene.save")).toBe("MALFORMED_BRIDGE_RESPONSE");
+    expect(await codeOf("filesystem.scan")).toBe("GODOT_RELOADING");
+    expect(await client.health!()).toBeNull();
+  });
+
   it("bridgeCall retries addon reloads, then returns a normal Godot envelope", async () => {
     let calls = 0;
     const bridge: BridgeClient = {

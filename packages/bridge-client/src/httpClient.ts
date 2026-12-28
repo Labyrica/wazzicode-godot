@@ -257,6 +257,21 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         else classify();
       };
 
+      const finishError = (e: NodeJS.ErrnoException) => {
+        if (timedOut) {
+          finish({
+            id: body.id,
+            ok: false,
+            result: null,
+            error: { code: "BRIDGE_TIMEOUT", message: `Bridge call timed out after ${timeoutMs}ms.` },
+            meta: {},
+          });
+          return;
+        }
+        // On a native abort the socket can close just before the OS reaps the editor.
+        finishTransportFailure(e?.message ?? "Bridge call failed.", e?.code === "ECONNREFUSED");
+      };
+
       const req = http.request(
         {
           host: t.host,
@@ -275,6 +290,18 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
+          // An answer that breaks off never gets to "end". Godot only answers what it has run, so
+          // a write must not be repeated here.
+          res.on("error", (e: Error) => {
+            if (timedOut || RELOAD_SAFE_EMPTY_RESPONSE_METHODS.has(method)) finishError(e);
+            else {
+              finish(malformedBridgeResponse(
+                body.id,
+                Buffer.concat(chunks).toString("utf8"),
+                `Godot's answer to '${method}' broke off. The call has run; check its effect before you repeat it.`,
+              ));
+            }
+          });
           res.on("end", () => {
             const text = Buffer.concat(chunks).toString("utf8");
             const status = res.statusCode ?? 0;
@@ -331,20 +358,7 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         req.destroy();
       });
 
-      req.on("error", (e: NodeJS.ErrnoException) => {
-        if (timedOut) {
-          finish({
-            id: body.id,
-            ok: false,
-            result: null,
-            error: { code: "BRIDGE_TIMEOUT", message: `Bridge call timed out after ${timeoutMs}ms.` },
-            meta: {},
-          });
-          return;
-        }
-        // On a native abort the socket can close just before the OS reaps the editor.
-        finishTransportFailure(e?.message ?? "Bridge call failed.", e?.code === "ECONNREFUSED");
-      });
+      req.on("error", finishError);
 
       req.write(payload);
       req.end();
@@ -372,6 +386,7 @@ export function createHttpBridgeClient(opts: HttpBridgeOptions = {}): BridgeClie
         (res) => {
           const chunks: Buffer[] = [];
           res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("error", () => resolve(null));
           res.on("end", () => {
             if ((res.statusCode ?? 0) < 200 || (res.statusCode ?? 0) >= 300) {
               resolve(null);
