@@ -390,6 +390,12 @@ fn spawn_project_self_heal(app: AppHandle, project: String) {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
             return;
         };
+        if let Some(addon) = value
+            .pointer("/projects/0/addon")
+            .filter(|addon| addon["action"] == "failed")
+        {
+            log::warn!("project self-heal left the old addon: {}", addon["detail"]);
+        }
         let repaired = summarize_self_heal(&value);
         if repaired.is_empty() {
             return;

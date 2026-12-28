@@ -111,4 +111,17 @@ function namedSection(contents: string, name: string): { start: number; end: num
   return { start, end: nextSection?.index ?? contents.length };
 }
 
-function locateAddonSource(): string | null { let dir = path.dirname(fileURLToPath(import.meta.url)); for (let i = 0; i < 12; i++) { const candidate = path.join(dir, "godot", "addons", "godot_vibe_os"); if (existsSync(path.join(candidate, "plugin.cfg"))) return candidate; const parent = path.dirname(dir); if (parent === dir) break; dir = parent; } return null; }
+/** The desktop app has no checkout to walk up to: it ships the addon beside gvibe.cjs. */
+export function locateAddonSource(moduleDir = path.dirname(fileURLToPath(import.meta.url))): string | null {
+  const bundled = path.join(moduleDir, "godot_vibe_os");
+  if (existsSync(path.join(bundled, "plugin.cfg"))) return bundled;
+  let dir = moduleDir;
+  for (let i = 0; i < 12; i++) {
+    const candidate = path.join(dir, "godot", "addons", "godot_vibe_os");
+    if (existsSync(path.join(candidate, "plugin.cfg"))) return candidate;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}

@@ -20,6 +20,7 @@ import {
   enableAddonInProjectFile,
   isAddonEnabledInProjectFile,
   isRuntimeProbeAutoloadConfigured,
+  locateAddonSource,
   RUNTIME_PROBE_AUTOLOAD_UID,
 } from "../apps/cli/src/commands/installAddon.js";
 
@@ -407,6 +408,16 @@ describe("gvibe update", () => {
     expect((await stat(guide)).mode & 0o777).toBe(0o664);
     expect((await lstat(path.join(project, "CLAUDE.md"))).isSymbolicLink()).toBe(true);
     expect((await update(project)).instructions.action).toBe("current");
+  });
+
+  it("finds the addon beside the bundled CLI, because the desktop app has no checkout", async () => {
+    const resources = await mkdtemp(path.join(os.tmpdir(), "gvibe-bundle-"));
+    temporaryDirectories.push(resources);
+    expect(locateAddonSource(resources)).toBeNull();
+    const bundled = path.join(resources, "godot_vibe_os");
+    await mkdir(bundled);
+    await writeFile(path.join(bundled, "plugin.cfg"), '[plugin]\nversion="0.1.0"\n', "utf8");
+    expect(locateAddonSource(resources)).toBe(bundled);
   });
 
   it("repairs an addon whose last update was interrupted", async () => {

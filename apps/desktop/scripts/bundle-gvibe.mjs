@@ -47,11 +47,10 @@ mkdirSync(resourcesDir, { recursive: true });
 // esbuild emits a CJS bundle. Two wrinkles handled here:
 //  1. dist/index.js only *exports* main() — it doesn't run it. We feed a tiny
 //     stdin entry that imports and invokes main(argv).
-//  2. The CLI uses `import.meta.url` for development path discovery.
+//  2. The CLI uses `import.meta.url` to find the addon that `gvibe update` installs.
 //     import.meta isn't available in CJS, so we define it to a real file URL of
-//     the emitted bundle via the banner. Those path walks are dev-only fallbacks
-//     (the app passes explicit --source / writes its own mcp config), so pointing
-//     them at gvibe.cjs is harmless.
+//     the emitted bundle via the banner. The addon has to stay beside gvibe.cjs:
+//     that is where the bundled CLI looks.
 await build({
   stdin: {
     contents: `import { main } from ${JSON.stringify(cliEntry)};\nmain(process.argv.slice(2));\n`,
