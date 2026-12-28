@@ -354,7 +354,7 @@ func _capture_viewport(params: Dictionary, capture_3d: bool) -> Dictionary:
 	var viewport: SubViewport = EditorInterface.get_editor_viewport_3d(_int_param(params, "viewportIndex", 0)) if capture_3d else EditorInterface.get_editor_viewport_2d()
 	if viewport == null:
 		return _fail("CAPTURE_UNAVAILABLE", "The editor viewport is unavailable.")
-	var image := viewport.get_texture().get_image()
+	var image := _draw_view(viewport, capture_3d)
 	if image == null or image.is_empty():
 		return _fail("CAPTURE_UNAVAILABLE", "The editor viewport has no image in the current display mode.")
 	var requested_width := clampi(_int_param(params, "width", 0), 0, 8192)
@@ -385,6 +385,32 @@ func _capture_viewport(params: Dictionary, capture_3d: bool) -> Dictionary:
 		"height": image.get_height(),
 		"bytes": png.size(),
 	})
+
+
+## Godot stops drawing a view while another main screen or window covers it, so its texture is outdated,
+## or empty if the view was never shown. This draws one frame without changing what the user sees.
+func _draw_view(viewport: SubViewport, is_3d: bool) -> Image:
+	var view := viewport.get_parent() as Control
+	var hidden := view != null and not view.is_visible_in_tree()
+	var enable_2d := hidden and not is_3d
+	var update_mode := viewport.render_target_update_mode
+	var view_size := view.size if view != null else Vector2.ZERO
+	var never_shown := hidden and mini(viewport.size.x, viewport.size.y) < 64
+	if never_shown:
+		view.size = EditorInterface.get_editor_main_screen().size
+	if enable_2d:
+		RenderingServer.viewport_set_disable_2d(viewport.get_viewport_rid(), false)
+		RenderingServer.viewport_set_environment_mode(viewport.get_viewport_rid(), RenderingServer.VIEWPORT_ENVIRONMENT_ENABLED)
+	viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
+	RenderingServer.force_draw(false)
+	var image := viewport.get_texture().get_image()
+	viewport.render_target_update_mode = update_mode
+	if enable_2d:
+		RenderingServer.viewport_set_disable_2d(viewport.get_viewport_rid(), true)
+		RenderingServer.viewport_set_environment_mode(viewport.get_viewport_rid(), RenderingServer.VIEWPORT_ENVIRONMENT_DISABLED)
+	if never_shown:
+		view.size = view_size
+	return image
 
 
 func _write_file(absolute: String, contents: PackedByteArray) -> Error:

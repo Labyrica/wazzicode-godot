@@ -134,6 +134,7 @@ export const godotApplyTextEdits: ToolDef<typeof EditShape, ScriptEditResult> = 
       const beforeSha = sha(before);
       if (args.preconditionSha256 && args.preconditionSha256 !== beforeSha) return err("UNSAVED_CHANGES", "File changed since it was read; refresh and rebase the edits.", { source: "filesystem" }, { expected: args.preconditionSha256, actual: beforeSha });
       const text = before.toString("utf8");
+      if (!Buffer.from(text, "utf8").equals(before)) return err("INVALID_ARGUMENT", "The file is not UTF-8, so an edit would destroy its special characters. Convert it to UTF-8 first.", { source: "filesystem" });
       const offsets = lineOffsets(text);
       const edits = args.edits.map((edit) => ({ start: pointOffset(text, offsets, edit.startLine, edit.startCol ?? 1), end: pointOffset(text, offsets, edit.endLine ?? edit.startLine, edit.endCol ?? edit.startCol ?? 1), newText: edit.newText }))
         // Applied from the end. At one position a replacement goes before the inserts, and the last insert first, so that the text reads in the given order.

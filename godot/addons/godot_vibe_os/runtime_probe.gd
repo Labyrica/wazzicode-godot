@@ -150,7 +150,7 @@ func _capture_frame(request_id: String, width: int, height: int) -> void:
 		_capture_in_progress = false
 		_send_capture_error(request_id, "Runtime screenshots require a display server.")
 		return
-	await RenderingServer.frame_post_draw
+	await _draw_frame()
 	var image := get_viewport().get_texture().get_image()
 	if image == null or image.is_empty():
 		_capture_in_progress = false
@@ -181,6 +181,16 @@ func _capture_frame(request_id: String, width: int, height: int) -> void:
 		}])
 
 
+## Godot draws nothing while the game's window is covered or minimized, so a picture then needs a frame of its own.
+func _draw_frame() -> void:
+	var drawn := Engine.get_frames_drawn()
+	for _frame in 2:
+		await get_tree().process_frame
+		if Engine.get_frames_drawn() > drawn:
+			return
+	RenderingServer.force_draw(false)
+
+
 func _send_capture_error(request_id: String, message: String) -> void:
 	if EngineDebugger.is_active():
 		EngineDebugger.send_message("%s:screenshot_error" % MESSAGE_PREFIX, [request_id, message])
@@ -209,7 +219,7 @@ func _capture_frame_sequence(request_id: String, frames: int, interval_ms: int, 
 			var wait_ms := interval_ms - (Time.get_ticks_msec() - previous_attempt_at)
 			if wait_ms > 0:
 				await get_tree().create_timer(float(wait_ms) / 1000.0, true, false, true).timeout
-		await RenderingServer.frame_post_draw
+		await _draw_frame()
 		previous_attempt_at = Time.get_ticks_msec()
 		var capture_started_usec := Time.get_ticks_usec()
 		var image := get_viewport().get_texture().get_image()

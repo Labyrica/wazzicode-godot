@@ -656,6 +656,8 @@ try {
   await testRequestsAndEdits();
   await testRuntimeSessions();
   await testGameStops();
+  // Opens windows, so it only runs with `pnpm test:godot --window`.
+  if (process.argv.includes("--window")) await testCoveredPictures();
   console.log(`Godot addon integration passed: auth, 23 RPC methods, inherited imports, undoable edits, runtime debug evidence, game frame capture (${frameEvidence}), save, capture containment, play, multi-editor discovery lifecycle, parallel and abandoned callers, edits that survive saving, runs with several game instances, and why a game stopped.`);
 } catch (error) {
   process.stderr.write(`${error.stack ?? error}\n`);
@@ -1384,18 +1386,71 @@ async function testGameStops() {
 }
 
 
-async function withScenarioEditor(name, files, check) {
+async function testCoveredPictures() {
+  await withScenarioEditor("covered", {
+    // The game gets a window of its own, which it minimizes.
+    ".godot/editor/project_metadata.cfg": "[game_view]\n\nembed_on_play=false\nmake_floating_on_play=false\n",
+    "flat.tscn": '[gd_scene format=3]\n\n[node name="Flat" type="Node2D"]\n\n[node name="Box" type="ColorRect" parent="."]\noffset_right = 100.0\noffset_bottom = 100.0\ncolor = Color(1, 0, 0, 1)\n',
+    "deep.tscn": '[gd_scene format=3]\n\n[sub_resource type="BoxMesh" id="1"]\n\n[sub_resource type="StandardMaterial3D" id="2"]\nshading_mode = 0\nalbedo_color = Color(1, 0, 0, 1)\n\n[node name="Deep" type="Node3D"]\n\n[node name="Cube" type="MeshInstance3D" parent="."]\nmesh = SubResource("1")\nsurface_material_override/0 = SubResource("2")\n',
+    "minimized.gd": "extends Node2D\n\n\nfunc _ready() -> void:\n\tDisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)\n\n\nfunc _process(_delta: float) -> void:\n\tposition.x += 1.0\n",
+    "minimized.tscn": '[gd_scene format=3]\n\n[ext_resource type="Script" path="res://minimized.gd" id="1"]\n\n[node name="Game" type="Node2D"]\nscript = ExtResource("1")\n\n[node name="Box" type="ColorRect" parent="."]\noffset_right = 100.0\noffset_bottom = 100.0\n',
+  }, async ({ rpc, evaluate, output }) => {
+    const redPixels = async (method) => evaluate(`var image := Image.load_from_file("${(await rpc(method)).absolutePath}")
+var count := 0
+for y in image.get_height():
+	for x in image.get_width():
+		var pixel := image.get_pixel(x, y)
+		if pixel.r > 0.6 and pixel.g < 0.4 and pixel.b < 0.4:
+			count += 1
+return count`);
+    const show = (screen) => evaluate(`EditorInterface.set_main_screen_editor("${screen}")`);
+    const viewWidth = () => evaluate("return EditorInterface.get_editor_viewport_2d().size.x");
+    await waitUntil(async () => !(await rpc("system.health")).filesystemScanning, START_TIMEOUT_MS, "the first scan to finish");
+
+    await show("Script");
+    await rpc("scene.open", { path: "res://flat.tscn" });
+    assert.ok(await viewWidth() < 64, "the 2D view must not have been shown yet");
+    const box = await redPixels("viewport.capture2D");
+    assert.ok(box > 0, "a 2D view that was never shown has a picture");
+    assert.ok(await viewWidth() < 64, "a capture must leave the size of the view alone");
+    await rpc("edit.setProperty", { nodePath: "Box", property: "size", value: [200, 200] });
+    assert.equal(await redPixels("viewport.capture2D"), box * 4, "a hidden 2D view shows the latest edit");
+
+    await show("3D");
+    await rpc("scene.open", { path: "res://deep.tscn" });
+    await delay(500);
+    const cube = await redPixels("viewport.capture3D");
+    assert.ok(cube > 0);
+    await show("Script");
+    await rpc("edit.setProperty", { nodePath: "Cube", property: "scale", value: [0.5, 0.5, 0.5] });
+    const smaller = await redPixels("viewport.capture3D");
+    assert.ok(smaller > 0 && smaller < cube / 2, `a hidden 3D view shows the latest edit: ${cube} -> ${smaller}`);
+
+    await rpc("play.run", { mode: "custom", path: "res://minimized.tscn" });
+    let capture;
+    await waitUntil(async () => (capture = await rpc("debug.captureFrames", { frames: 3, intervalMs: 100, width: 240 })).state !== "not_running", START_TIMEOUT_MS, "the minimized game");
+    const { captureId } = capture;
+    await waitUntil(async () => (capture = await rpc("debug.captureFrames", { captureId, sinceIndex: 0 })).state !== "pending", 10_000, "pictures of a minimized game");
+    assert.equal(capture.error, null);
+    assert.equal(new Set(capture.frames.map((frame) => frame.hash)).size, 3, "a minimized game shows three different moments");
+    await rpc("play.stop");
+    assert.doesNotMatch(output(), /SCRIPT ERROR/);
+  }, { window: true });
+}
+
+
+async function withScenarioEditor(name, files, check, { window = false } = {}) {
   const { root, project } = createProjectScenario(name);
   patchAddon(project, "bridge_router.gd", "\tmatch method:\n", TEST_METHODS);
   for (const [file, contents] of Object.entries(files)) {
     mkdirSync(path.dirname(path.join(project, file)), { recursive: true });
     writeFileSync(path.join(project, file), contents);
   }
-  appendFileSync(path.join(project, "project.godot"), '\n[editor]\n\nrun/main_run_args="--headless"\n');
+  if (!window) appendFileSync(path.join(project, "project.godot"), '\n[editor]\n\nrun/main_run_args="--headless"\n');
   const discoveryFile = path.join(project, ".godot", "godot-vibe-os", "bridge.json");
   let run;
   try {
-    run = spawnScenarioEditor(project);
+    run = spawnScenarioEditor(project, [], window ? [] : ["--headless"]);
     const target = await waitForDiscoveryPath(run.child, discoveryFile, START_TIMEOUT_MS);
     await check({ project, discoveryFile, target, child: run.child, output: run.output, ...bridgeClient(target) });
   } catch (error) {
@@ -1464,8 +1519,8 @@ function createProjectScenario(name) {
 }
 
 
-function spawnScenarioEditor(project, extraArgs = []) {
-  const child = spawn(godot, ["--headless", "--editor", "--path", project, "--no-header", ...extraArgs], { stdio: ["ignore", "pipe", "pipe"], env: godotEnv });
+function spawnScenarioEditor(project, extraArgs = [], display = ["--headless"]) {
+  const child = spawn(godot, [...display, "--editor", "--path", project, "--no-header", ...extraArgs], { stdio: ["ignore", "pipe", "pipe"], env: godotEnv });
   let output = "";
   child.stdout.on("data", (chunk) => { output += chunk; });
   child.stderr.on("data", (chunk) => { output += chunk; });

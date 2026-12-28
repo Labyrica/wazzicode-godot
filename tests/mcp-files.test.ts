@@ -256,6 +256,21 @@ describe("Godot text mutation tools", () => {
     expect(await godotApplyTextEdits.run({ path: "scripts/order.gd", edits: [replace, replace] }, ctx)).toMatchObject({ ok: false });
   });
 
+  it("refuses to edit a file whose characters it cannot keep", async () => {
+    const root = await project();
+    const file = path.join(root, "Old.cs");
+    const ctx = buildContext({ mock: true, projectPath: root });
+    const edits = [{ startLine: 2, startCol: 1, newText: "// new\n" }];
+    const latin = Buffer.from("// Zur\u00FCck\nclass Old {}\n", "latin1");
+    await writeFile(file, latin);
+    expect(await godotApplyTextEdits.run({ path: "Old.cs", edits }, ctx)).toMatchObject({ ok: false, error: { code: "INVALID_ARGUMENT" } });
+    expect((await readFile(file)).equals(latin)).toBe(true);
+
+    await writeFile(file, "\uFEFF// Zur\u00FCck\nclass Old {}\n");
+    expect(await godotApplyTextEdits.run({ path: "Old.cs", edits }, ctx)).toMatchObject({ ok: true });
+    expect(await readFile(file, "utf8")).toBe("\uFEFF// Zur\u00FCck\n// new\nclass Old {}\n");
+  });
+
   it("leaves the original intact and no temp artifact when atomic publication cannot start", async () => {
     if (process.platform === "win32" || process.getuid?.() === 0) return;
     const root = await project();
